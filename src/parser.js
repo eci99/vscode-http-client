@@ -35,6 +35,10 @@ const HANDLER_START_RE = /^>(?!>)\s*(\{%|\S)/;
 const RESPONSE_FILE_RE = /^>>(!?)\s+(.+)$/;
 const BODY_FILE_RE = /^<(@?)\s+(\S.*)$/;
 
+function stripFetchXmlComments(value) {
+  return value.replace(/<!--[\s\S]*?-->/g, '');
+}
+
 function parse(text) {
   const lines = text.split(/\r?\n/);
   const fileVariables = {};
@@ -146,6 +150,7 @@ function parseBlock(block, fileVariables) {
       requestLine += L[i].text.trim();
       i++;
     }
+    requestLine = stripFetchXmlComments(requestLine);
   }
   let rl = requestLine;
   const vm = rl.match(/\s+(HTTP\/[\d.]+)$/i);
@@ -219,4 +224,4 @@ function findRequestAt(parsed, line) {
   return found || parsed.requests[0] || null;
 }
 
-module.exports = { parse, findRequestAt, METHODS };
+module.exports = { parse, findRequestAt, METHODS, stripFetchXmlComments };

@@ -9,7 +9,7 @@
  * kept as raw text, so that nothing is lost when a block is written back.
  */
 
-const { METHODS } = require('./parser');
+const { METHODS, stripFetchXmlComments } = require('./parser');
 
 const SEPARATOR_RE = /^###(.*)$/;
 const TAG_RE = /^(?:#|\/\/)\s*@([\w-]+)\s*(.*)$/;
@@ -140,6 +140,7 @@ function blockModel(block) {
       requestLine += L[i].trim();
       multiline = true;
     }
+    requestLine = stripFetchXmlComments(requestLine);
   }
   const req = { method: 'GET', url: '', query: [], multilineQuery: false, httpVersion: '', headers: [], headerExtra: '', body: '', handlers: '', responseFile: null };
   let rl = requestLine;

@@ -129,6 +129,7 @@ test('parser', () => {
 test('formatted FetchXML stays in the query parameter', () => {
   const text = `GET https://api.example/incidents?fetchXml=<fetch top="2">
     <entity name="incident">
+      <!-- <condition attribute="ba_case" operator="in">disabled case filter</condition> -->
       <condition attribute="createdon" operator="gt" value="2026-03-10T00:00:00+00:00" />
     </entity>
   </fetch>
