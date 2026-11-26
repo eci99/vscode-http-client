@@ -30,6 +30,17 @@ function formatResult(r, opts = {}) {
   const out = [];
   out.push(`// ${r.title}`);
   if (r.request) out.push(`// ${r.request.method} ${r.request.url}`);
+  if (r.request) {
+    out.push('// Request headers:');
+    for (const h of r.request.headers) {
+      const hidden = h.name.toLowerCase() === 'authorization' && !opts.revealAuthorization;
+      out.push(`// ${h.name}: ${hidden ? '[hidden]' : h.value}`);
+    }
+    if (r.request.body && r.request.body.length) {
+      out.push('// Request body:');
+      for (const line of r.request.body.toString('utf8').split(/\r?\n/)) out.push(`// ${line}`);
+    }
+  }
   if (opts.environment !== undefined) out.push(`// Environment: ${opts.environment}`);
   if (r.missing.length) out.push(`// ⚠ Unresolved variables: ${r.missing.join(', ')}`);
   if (r.error) {
@@ -56,7 +67,12 @@ function formatResult(r, opts = {}) {
 }
 
 function formatResults(results, opts) {
-  return results.map(r => formatResult(r, opts)).join('\n\n###\n\n') + '\n';
+  return results.map((r, index) => formatResult(r, {
+    ...opts,
+    revealAuthorization: opts && opts.revealedAuthorizationIndexes
+      ? opts.revealedAuthorizationIndexes.has(index)
+      : !!(opts && opts.revealAuthorization)
+  })).join('\n\n###\n\n') + '\n';
 }
 
 module.exports = { formatResult, formatResults, formatBytes, STATUS_LINE, isBinaryResponse };

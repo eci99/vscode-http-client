@@ -476,6 +476,13 @@ test('runner end-to-end', async () => {
   const text = formatResults(results);
   assert.ok(text.includes('HTTP/1.1 200 OK'));
   assert.ok(text.includes('✗ will fail: expected failure'));
+  assert.ok(text.includes('// Authorization: [hidden]'));
+  assert.ok(!text.includes('// Authorization: Bearer tok-janos'));
+  assert.ok(text.includes('// Request body:\n// {"user": "janos"}'));
+  assert.ok(formatResults(results, { revealAuthorization: true }).includes('// Authorization: Bearer tok-janos'));
+  const scopedAuthorization = formatResults([auth, auth], { revealedAuthorizationIndexes: new Set([1]) });
+  assert.strictEqual((scopedAuthorization.match(/Authorization: \[hidden\]/g) || []).length, 1);
+  assert.strictEqual((scopedAuthorization.match(/Authorization: Bearer tok-janos/g) || []).length, 1);
 
   // second run of file request must not overwrite (-1 suffix)
   await runRequest(p.requests[2], ctx);
