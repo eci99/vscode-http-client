@@ -3,6 +3,16 @@
 All notable changes to this extension are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.16] – 2026-12-10
+
+### Changed
+
+- In-place variables `@name = value` inside a `###` block apply only to that request and
+  override variables of the same name from the environment (including `$shared`),
+  `client.global` and the file. A value may refer to its own name, e.g. `@host = {{host}}/v2`.
+  Variables before the first `###` still apply to the whole file. Hover and completion show the
+  variables of the request at the cursor.
+
 ## [0.1.15] – 2026-11-13
 
 ### Added

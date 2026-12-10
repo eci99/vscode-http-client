@@ -7,7 +7,8 @@
  *   ### Request title                 – request separator (title optional)
  *   # @name login  /  # @name = login – request name; other @tags: @no-redirect, @no-log, @no-cookie-jar,
  *                                       @no-auto-encoding, @timeout 30, @connection-timeout 2 m
- *   @host = example.com               – in-place (file) variables
+ *   @host = example.com               – in-place variables: before the first ### they apply to the whole
+ *                                       file, inside a ### block only to that request (overriding others)
  *   < {% ... %}  /  < ./script.js     – pre-request script
  *   GET https://{{host}}/path HTTP/1.1
  *       ?param=1                      – indented query continuation lines
@@ -54,10 +55,15 @@ function parse(text) {
   });
   blocks.push(current);
 
-  for (const block of blocks) {
-    const req = parseBlock(block, fileVariables);
+  blocks.forEach((block, index) => {
+    // Variables before the first ### apply to the whole file, those of a ### block only to its request.
+    // A ### block without a request only defines variables; they apply to the whole file as well.
+    const variables = {};
+    const req = parseBlock(block, variables);
     if (req) requests.push(req);
-  }
+    if (index === 0 || !req) Object.assign(fileVariables, variables);
+    else req.variables = variables;
+  });
   return { requests, fileVariables };
 }
 
@@ -85,12 +91,13 @@ function readScript(L, i, prefixLen) {
   return { script: { code: codeLines.join('\n'), line: L[i].no }, end: Math.min(j, L.length - 1) };
 }
 
-function parseBlock(block, fileVariables) {
+function parseBlock(block, variables) {
   const L = block.lines;
   const req = {
     title: block.title || null,
     name: null,
     tags: {},
+    variables: {},     // request-local in-place variables (of a ### block; override all others)
     preScripts: [],
     method: 'GET',
     url: '',
@@ -118,7 +125,7 @@ function parseBlock(block, fileVariables) {
     }
     if (COMMENT_RE.test(t)) continue;
     if ((m = t.match(FILE_VAR_RE))) {
-      fileVariables[m[1]] = m[2].trim();
+      variables[m[1]] = m[2].trim();
       continue;
     }
     if (t.startsWith('<') && !t.startsWith('<@')) {

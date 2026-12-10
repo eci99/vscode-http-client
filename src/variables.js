@@ -81,23 +81,34 @@ function stringify(v) {
   return typeof v === 'object' ? JSON.stringify(v) : String(v);
 }
 
+/** The named variable sources, the first one that defines a name wins. */
+function namedSources(state) {
+  return [
+    ['local', state.localVars], ['environment', state.envVars], ['global', state.globals],
+    ['file', state.fileVars], ['request', state.requestVars]
+  ];
+}
+
 /**
- * Builds a resolver over the variable sources in priority order, as documented for the
- * IntelliJ HTTP Client: environment > client.global > in-place file variables > request variables.
+ * Builds a resolver over the variable sources in priority order: the in-place variables of the
+ * request's own ### block first, then as documented for the IntelliJ HTTP Client:
+ * environment > client.global > in-place file variables > request variables.
+ * A value referring to its own name (`@host = {{host}}:8080`) gets the value of the next source.
  */
 function makeResolver(state) {
-  const sources = () => [state.envVars, state.globals, state.fileVars, state.requestVars];
-  const resolve = (name, depth) => {
+  const resolve = (name, depth, from = 0) => {
     if (depth > 20) return undefined;
     if (name === '$projectRoot') return state.projectRoot;
     const auth = name.match(/^\$auth\.token\(\s*(['"])([^'"]+)\1\s*\)$/);
     if (auth) return state.authTokens && state.authTokens[auth[2]];
     if (name.startsWith('$')) return resolveDynamic(name);
-    for (const src of sources()) {
+    const sources = namedSources(state);
+    for (let i = from; i < sources.length; i++) {
+      const src = sources[i][1];
       if (src && Object.prototype.hasOwnProperty.call(src, name)) {
         const s = stringify(src[name]);
         if (s === undefined || s === null) return s;
-        return substitute(s, n => resolve(n, depth + 1));
+        return substitute(s, n => resolve(n, depth + 1, n === name ? i + 1 : 0));
       }
     }
     return undefined;
@@ -108,11 +119,7 @@ function makeResolver(state) {
 /** Like makeResolver, but also reports which source a name came from (for hovers). */
 function describeVariable(state, name) {
   if (name.startsWith('$')) return { source: 'dynamic', value: makeResolver(state)(name) };
-  const named = [
-    ['environment', state.envVars], ['global', state.globals],
-    ['file', state.fileVars], ['request', state.requestVars]
-  ];
-  for (const [source, src] of named) {
+  for (const [source, src] of namedSources(state)) {
     if (src && Object.prototype.hasOwnProperty.call(src, name)) {
       return { source, value: makeResolver(state)(name) };
     }

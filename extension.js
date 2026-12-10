@@ -560,14 +560,16 @@ const documentSymbolProvider = {
   }
 };
 
-function variableState(doc) {
+// The variables as seen by the request at the given line (its own in-place variables included).
+function variableState(doc, line) {
   const parsed = parse(doc.getText());
   const envs = loadEnvironments(doc);
   const envName = selectedEnv();
+  const req = line === undefined ? null : parsed.requests.find(r => r.startLine <= line && line <= r.endLine);
   return {
     parsed, envs,
     state: {
-      requestVars: {}, fileVars: parsed.fileVariables, globals,
+      requestVars: {}, localVars: req ? req.variables : {}, fileVars: parsed.fileVariables, globals,
       envVars: envs.get(envs.names.includes(envName) ? envName : null)
     }
   };
@@ -688,7 +690,7 @@ const completionProvider = {
     const files = fileCompletions(doc, pos, before);
     if (files) return files;
     if (!/\{\{[^}]*$/.test(before)) return contextCompletions(doc, pos);
-    const { envs, state } = variableState(doc);
+    const { envs, state } = variableState(doc, pos.line);
     const items = [];
     const add = (name, detail, kind, documentation) => {
       const it = new vscode.CompletionItem(name, kind);
@@ -703,6 +705,7 @@ const completionProvider = {
       return docMd(`Current value (${info ? info.source : 'unresolved'}):\n\n\`\`\`text\n${value}\n\`\`\``, 'kinds-of-variables');
     };
     const V = vscode.CompletionItemKind.Variable;
+    Object.keys(state.localVars).forEach(k => add(k, 'request variable (this request only)', V, valueDoc(k)));
     environmentKeys(envs).forEach(k => add(k, 'environment variable', V, valueDoc(k)));
     Object.keys(state.fileVars).forEach(k => add(k, 'file variable', V, valueDoc(k)));
     Object.keys(globals).forEach(k => add(k, 'global variable (client.global)', V, valueDoc(k)));
@@ -823,7 +826,7 @@ const hoverProvider = {
     const range = doc.getWordRangeAtPosition(pos, /\{\{\s*[^{}]+?\s*\}\}/);
     if (!range) return contextHover(doc, pos);
     const name = doc.getText(range).slice(2, -2).trim();
-    const { state } = variableState(doc);
+    const { state } = variableState(doc, pos.line);
     const info = describeVariable(state, name);
     const md = new vscode.MarkdownString();
     const dynamic = DYNAMIC_VARIABLES.find(([n]) => n === name || n.split('(')[0] === name.split('(')[0]);

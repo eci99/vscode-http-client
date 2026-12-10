@@ -10,7 +10,7 @@ const { parse, findRequestAt } = require('../src/parser');
 const { runRequest, buildRequest, toCurl } = require('../src/runner');
 const { CookieJar } = require('../src/cookies');
 const { formatResults } = require('../src/format');
-const { resolveDynamic } = require('../src/variables');
+const { resolveDynamic, describeVariable } = require('../src/variables');
 const intellisense = require('../src/intellisense');
 const { fileReferences, movedReferenceEdits } = require('../src/file-references');
 const visual = require('../src/visual-model');
@@ -369,6 +369,29 @@ test('OAuth2 failures do not send the API request', async () => {
   await assert.rejects(provider('auth', { Security: { Auth: { auth: profile } } }), /HTTP loopback URL/);
   profile['Redirect URL'] = 'http://127.0.0.1:0/';
   await assert.rejects(provider('auth', { Security: { Auth: { auth: profile } } }), /could not open/);
+});
+
+test('request-local in-place variables', () => {
+  const { makeResolver } = require('../src/variables');
+  const p = parse([
+    '@host = file.io', '@user = file', 'GET https://{{host}}/first', '',
+    '### Local', '@host = {{host}}:8080', '@token = abc', 'GET https://{{host}}/{{user}}?t={{token}}', '',
+    '### Other', 'GET https://{{host}}/{{token}}'
+  ].join('\n'));
+  assert.deepStrictEqual(p.fileVariables, { host: 'file.io', user: 'file' });
+  assert.deepStrictEqual(p.requests.map(r => r.variables), [{}, { host: '{{host}}:8080', token: 'abc' }, {}]);
+  const urls = env => p.requests.map(r =>
+    buildRequest(r, { requestVars: {}, fileVars: p.fileVariables, globals: {}, envVars: env }, tmp).url);
+  assert.deepStrictEqual(urls({}), [
+    'https://file.io/first', 'https://file.io:8080/file?t=abc', 'https://file.io/{{token}}'
+  ]);
+  // local variables override the environment; {{host}} in its own value is the environment's
+  assert.deepStrictEqual(urls({ host: 'env.io', token: 'envtok' }), [
+    'https://env.io/first', 'https://env.io:8080/file?t=abc', 'https://env.io/envtok'
+  ]);
+  const all = { localVars: { v: 'local' }, envVars: { v: 'env' }, globals: { v: 'global' }, fileVars: { v: 'file' } };
+  assert.strictEqual(makeResolver(all)('v'), 'local');
+  assert.strictEqual(describeVariable(all, 'v').source, 'local');
 });
 
 test('runner end-to-end', async () => {

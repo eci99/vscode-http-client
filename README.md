@@ -235,8 +235,9 @@ all environments; the private file overrides the public one.
 
 ### Variable precedence
 
-If a name is defined more than once, the first of these wins, as in the IntelliJ HTTP Client:
-environment → `client.global` → in-place file variables `@name = value` → `request.variables`
+If a name is defined more than once, the first of these wins: variables `@name = value` inside
+the request's `###` block (they apply only to that request) → environment → `client.global` →
+in-place file variables `@name = value` before the first `###` → `request.variables`
 (pre-request script).
 
 ## Notes

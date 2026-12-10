@@ -8,3 +8,4 @@ examples/**
 **/*.map
 node_modules/**
 images/demo.gif
+graphify-out/**

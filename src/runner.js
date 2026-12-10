@@ -35,7 +35,7 @@ function rawBodyText(req) {
  * `missing` collects unresolved variable names.
  */
 function buildRequest(req, state, baseDir, missing = new Set()) {
-  const resolve = makeResolver(state);
+  const resolve = makeResolver({ localVars: req.variables, ...state });
   const sub = t => substitute(t, n => {
     const v = resolve(n);
     if (v === undefined || v === null) missing.add(n);
@@ -158,8 +158,8 @@ async function runRequest(req, ctx) {
   const log = line => result.logs.push(line);
   const requestVars = {};
   const state = {
-    requestVars, fileVars: ctx.fileVars, globals: ctx.globals, envVars: ctx.envVars, projectRoot: ctx.projectRoot,
-    authTokens: Object.create(null)
+    requestVars, localVars: req.variables, fileVars: ctx.fileVars, globals: ctx.globals, envVars: ctx.envVars,
+    projectRoot: ctx.projectRoot, authTokens: Object.create(null)
   };
   const globalHeaders = ctx.globalHeaders || {};
   const sandboxOpts = {

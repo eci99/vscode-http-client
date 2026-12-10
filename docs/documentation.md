@@ -254,19 +254,21 @@ An unresolved variable stays in the request as `{{name}}`; the response tab list
 | --- | --- | --- | --- |
 | Environment | `http-client.env.json`, `http-client.private.env.json` | all files using the environment | `request.environment.get()`, `client.variables.environment` |
 | Global | `client.global.set()` in a script | all files of the workspace, kept until cleared | `client.global`, `client.variables.global` |
-| In-place | `@name = value` in the `.http` file | this file | `client.variables.file` |
+| In-place | `@name = value` in the `.http` file before the first `###` | this file | `client.variables.file` |
+| Request-local | `@name = value` inside a `###` block | only this request | – |
 | Request | `request.variables.set()` in a pre-request script | the following request | `request.variables`, `client.variables.request` |
 | Dynamic | built in | everywhere | without braces, e.g. `$uuid` |
 
 ### Precedence
 
-If the same name is defined more than once, the first of these wins (as documented for the
-IntelliJ HTTP Client):
+If the same name is defined more than once, the first of these wins (from 2. on as documented
+for the IntelliJ HTTP Client):
 
-1. environment
-2. global (`client.global`)
-3. in-place (`@name = value`)
-4. request (`request.variables`)
+1. request-local (`@name = value` inside the request's `###` block)
+2. environment
+3. global (`client.global`)
+4. in-place (`@name = value` before the first `###`)
+5. request (`request.variables`)
 
 ### In-place variables
 
@@ -278,8 +280,25 @@ IntelliJ HTTP Client):
 GET {{base}}/users
 ```
 
-In-place variables can be anywhere before a request line and apply to the whole file. Their
-values may refer to other variables; references are resolved when the request is sent.
+In-place variables before the first `###` apply to the whole file. Their values may refer to
+other variables; references are resolved when the request is sent.
+
+In-place variables inside a `###` block (before its request line) apply only to that request and
+override variables of the same name from the environment, `client.global` and the file. A value
+may refer to its own name to extend the overridden value:
+
+```http
+@host = localhost:8080
+
+### Version 2 only
+@host = {{host}}/v2
+@user = test
+GET http://{{host}}/users/{{user}}
+```
+
+Here `{{host}}` is `localhost:8080/v2` (or the environment's `host` followed by `/v2`) and
+`{{user}}` is known only in this request. A `###` block with variables but no request defines
+them for the whole file.
 
 ### Dynamic variables
 
@@ -774,7 +793,7 @@ contains:
 | Body | the body as text. The buttons set `Content-Type` (JSON, form, XML, text, multipart) and, for an empty body, insert a template. **Format JSON** pretty-prints a valid JSON body. `< ./file` and `<@ ./file` work as in the text. |
 | Scripts | pre-request script and response handler as written in the file (`< {% … %}`, `> ./handler.js`), with templates; the file for `>>` / `>>!` |
 | Options | the tags `@no-redirect`, `@no-log`, `@no-cookie-jar`, `@no-auto-encoding`, `@timeout`, `@connection-timeout` and any other tags |
-| Variables | in-place variables (`@name = value`) defined in this block |
+| Variables | in-place variables (`@name = value`) defined in this block; in a `###` block they apply only to its request |
 | Comments | the comment lines before the request |
 
 The first part of a file, before the first `###`, appears as the *File* card with its in-place
