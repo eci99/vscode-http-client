@@ -3,6 +3,18 @@
 All notable changes to this extension are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.19] – 2026-12-12
+
+### Added
+
+- AI agents can list requests and environments and send requests, with the environment, scripts,
+  OAuth2 logins, cookies and global variables of the VS Code window. Claude Code and other agents
+  connect through an MCP server (**HTTP-Client: Set Up MCP Server for AI Agents**, off by default);
+  the agent mode of VS Code has the same tools without setup.
+- VS Code asks before an agent sends a request, until the environment is allowed for good.
+  **HTTP-Client: Reset Permissions of AI Agents** takes that back. Secrets are masked in what
+  agents get.
+
 ## [0.1.18] – 2026-12-12
 
 ### Added

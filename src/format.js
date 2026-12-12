@@ -59,4 +59,4 @@ function formatResults(results, opts) {
   return results.map(r => formatResult(r, opts)).join('\n\n###\n\n') + '\n';
 }
 
-module.exports = { formatResult, formatResults, formatBytes, STATUS_LINE, isBinaryResponse };
+module.exports = { formatResult, prettyBody, formatResults, formatBytes, STATUS_LINE, isBinaryResponse };

@@ -8,13 +8,16 @@ const { parse, findRequestAt } = require('./src/parser');
 const { runRequest, buildRequest, toCurl } = require('./src/runner');
 const { CookieJar } = require('./src/cookies');
 const { formatResults, STATUS_LINE, isBinaryResponse } = require('./src/format');
-const { DYNAMIC_VARIABLES, describeVariable } = require('./src/variables');
+const { DYNAMIC_VARIABLES, describeVariable, makeResolver, substitute } = require('./src/variables');
 const intellisense = require('./src/intellisense');
 const { fileReferences: fileReferencesIn, movedReferenceEdits } = require('./src/file-references');
-const { buildIndex } = require('./src/variable-references');
+const { buildIndex, SETTINGS } = require('./src/variable-references');
 const { VisualEditorProvider, VIEW_TYPE: VISUAL_EDITOR, openWith } = require('./src/visual-editor');
 const { EnvironmentEditor } = require('./src/env-editor');
 const { createAuthProvider } = require('./src/auth');
+const { createAgentTools, secretValues } = require('./src/agent-tools');
+const { createRpcHandler, startServer, installBridge } = require('./src/mcp-server');
+const manifest = require('./package.json');
 
 const resolveAuthToken = createAuthProvider({
   openExternal: url => vscode.env.openExternal(vscode.Uri.parse(url)),
@@ -350,9 +353,8 @@ function resolveTarget(uriArg, lineArg) {
   return { doc, line };
 }
 
-function makeContext(doc, parsed) {
+function makeContext(doc, parsed, envName = selectedEnv()) {
   const cfg = vscode.workspace.getConfiguration('httpClient');
-  const envName = selectedEnv();
   const envs = loadEnvironments(doc);
   if (envName && !envs.names.includes(envName)) {
     output.appendLine(`Environment "${envName}" not found – running without environment.`);
@@ -386,10 +388,13 @@ function logResult(r, req) {
 }
 
 async function execute(doc, requests) {
+  if (vscode.workspace.getConfiguration('httpClient').get('saveAllBeforeRequest', true)) await vscode.workspace.saveAll(false);
+  await runAndShow(doc, requests, makeContext(doc, parse(doc.getText())));
+}
+
+/** Sends the requests and shows the responses; returns the results. Only `uri` of the document is needed. */
+async function runAndShow(doc, requests, ctx) {
   const cfg = vscode.workspace.getConfiguration('httpClient');
-  if (cfg.get('saveAllBeforeRequest', true)) await vscode.workspace.saveAll(false);
-  const parsed = parse(doc.getText());
-  const ctx = makeContext(doc, parsed);
   const results = [];
   const environment = !ctx.envName ? 'none' : ctx.envFound ? ctx.envName : `${ctx.envName} (not found – none used)`;
   const pending = requests.map(r => `// Sending ${r.name || r.title || `${r.method} ${r.url}`} …`).join('\n');
@@ -420,6 +425,7 @@ async function execute(doc, requests) {
   }
   if (errors) vscode.window.setStatusBarMessage(`$(error) HTTP-Client: ${errors} request(s) failed`, 5000);
   else if (failed) vscode.window.setStatusBarMessage(`$(warning) HTTP-Client: ${failed} test(s) failed`, 5000);
+  return results;
 }
 
 async function sendRequest(uriArg, lineArg) {
@@ -522,6 +528,163 @@ async function copyAsCurl() {
   } catch (e) {
     vscode.window.showErrorMessage(`Cannot build request: ${e.message}`);
   }
+}
+
+// ------------------------------------------------------------------ AI agents
+
+const AGENT_TOOLS = manifest.contributes.languageModelTools;
+const AGENT_PERMISSIONS = 'httpClient.agentEnvironments';
+const APPROVAL_TIMEOUT_MS = 120000;
+const mcpDir = () => path.join(os.homedir(), '.http-client-mcp');
+
+/**
+ * Asks before an agent sends a request, until the user allows the environment for good. That is kept
+ * in the workspace state and not in the settings: an agent could change .vscode/settings.json.
+ */
+async function approveAgentRequest({ fsPath, file, line, target, environment }) {
+  const files = findEnvFiles({ uri: vscode.Uri.file(fsPath) });
+  const key = JSON.stringify([files ? files.dir : null, environment]);
+  const allowed = ctxGlobal.workspaceState.get(AGENT_PERMISSIONS, []);
+  if (allowed.includes(key)) return true;
+  const ONCE = 'Allow Once';
+  const ALWAYS = environment ? `Always Allow for "${environment}"` : 'Always Allow without Environment';
+  const shown = target.length > 200 ? `${target.slice(0, 200)}…` : target;
+  // Not modal: a key pressed while typing elsewhere must not allow anything.
+  let timer;
+  const answer = await Promise.race([
+    vscode.window.showWarningMessage(
+      `An AI agent wants to send ${shown} (${file}:${line}) ${environment ? `with the environment "${environment}"` : 'without an environment'}.`,
+      ONCE, ALWAYS, 'Deny'),
+    new Promise(resolve => { timer = setTimeout(resolve, APPROVAL_TIMEOUT_MS); })
+  ]);
+  clearTimeout(timer);
+  if (answer === ALWAYS) {
+    await ctxGlobal.workspaceState.update(AGENT_PERMISSIONS, [...ctxGlobal.workspaceState.get(AGENT_PERMISSIONS, []), key]);
+  }
+  return answer === ONCE || answer === ALWAYS;
+}
+
+// Agents work with the files on disk, so that is what is sent – not the unsaved text of an editor.
+const agentTools = createAgentTools({
+  isTrusted: () => vscode.workspace.isTrusted,
+  folders: () => (vscode.workspace.workspaceFolders || []).filter(f => f.uri.scheme === 'file').map(f => f.uri.fsPath),
+  listFiles: async () => (await vscode.workspace.findFiles('**/*.{http,rest}', '**/{node_modules,.git}/**')).map(uri => uri.fsPath),
+  readFile: readText,
+  hasUnsavedChanges: fsPath => vscode.workspace.textDocuments.some(d => d.isDirty && d.uri.scheme === 'file' && d.uri.fsPath === fsPath),
+  environments: fsPath => {
+    const envs = loadEnvironments({ uri: vscode.Uri.file(fsPath) });
+    return {
+      names: envs.names, selected: selectedEnv(),
+      variables: name => Object.keys(envs.get(name)).filter(v => !SETTINGS.has(v)),
+      secrets: name => {
+        const resolve = makeResolver({ envVars: envs.get(name), globals });
+        return secretValues(envs.files && readJson(envs.files.priv), text => substitute(text, resolve));
+      }
+    };
+  },
+  approve: approveAgentRequest,
+  send: async ({ fsPath, parsed, req, environment }) => {
+    const doc = { uri: vscode.Uri.file(fsPath) };
+    const ctx = makeContext(doc, parsed, environment);
+    const tokens = [];
+    const resolveToken = ctx.resolveAuthToken;
+    ctx.resolveAuthToken = async (...args) => {
+      const token = await resolveToken(...args);
+      tokens.push(token);
+      return token;
+    };
+    output.appendLine(`An AI agent sends ${req.method} ${req.url} (${path.basename(fsPath)}:${req.line + 1})`);
+    const [result] = await runAndShow(doc, [req], ctx);
+    return { result, tokens };
+  }
+});
+
+/** The tools for the agent mode of VS Code; versions before 1.95 do not have them. */
+function registerAgentTools() {
+  if (!vscode.lm || !vscode.lm.registerTool) return [];
+  return AGENT_TOOLS.map(({ name }) => vscode.lm.registerTool(name, {
+    prepareInvocation({ input }) {
+      if (name !== 'httpclient_send_request') return undefined;
+      let request;
+      try { request = agentTools.prepare(input); } catch (e) { return undefined; } // invoke reports it
+      const { file, line, label, target, environment } = request;
+      return {
+        invocationMessage: `Sending ${label}`,
+        confirmationMessages: {
+          title: 'Send HTTP request?',
+          message: `${target}\n\n${file}:${line}, environment: ${environment || 'none'}`
+        }
+      };
+    },
+    async invoke({ input }) {
+      const { text, isError } = await agentTools.call(name, input);
+      if (isError) throw new Error(text);
+      return new vscode.LanguageModelToolResult([new vscode.LanguageModelTextPart(text)]);
+    }
+  }));
+}
+
+// The MCP server of this window, while `httpClient.mcp.enabled` is on. Changes wait for each other.
+let mcpServer;
+let mcpChange = Promise.resolve();
+let deactivated = false;
+
+function updateMcpServer() {
+  mcpChange = mcpChange.then(async () => {
+    const enabled = vscode.workspace.getConfiguration('httpClient').get('mcp.enabled', false);
+    const folders = (vscode.workspace.workspaceFolders || []).filter(f => f.uri.scheme === 'file').map(f => f.uri.fsPath);
+    if (!enabled || !folders.length) {
+      stopMcpServer();
+    } else if (mcpServer) {
+      mcpServer.setFolders(folders);
+    } else {
+      installBridge(path.join(__dirname, 'mcp', 'bridge.js'), mcpDir());
+      mcpServer = await startServer({
+        dir: mcpDir(), folders,
+        handle: createRpcHandler({
+          version: manifest.version,
+          tools: AGENT_TOOLS.map(t => ({ name: t.name, title: t.displayName, description: t.modelDescription, inputSchema: t.inputSchema })),
+          call: agentTools.call
+        })
+      });
+      if (deactivated) stopMcpServer();
+    }
+  }).catch(e => { output.appendLine(`MCP server: ${e.message}`); });
+  return mcpChange;
+}
+
+function stopMcpServer() {
+  if (mcpServer) mcpServer.dispose();
+  mcpServer = undefined;
+}
+
+/** Turns the MCP server on and offers what is needed to connect an agent. */
+async function setUpMcp() {
+  await vscode.workspace.getConfiguration('httpClient').update('mcp.enabled', true, vscode.ConfigurationTarget.Global);
+  await updateMcpServer();
+  if (!mcpServer) {
+    vscode.window.showErrorMessage('The MCP server is not running. Open a folder first; details are in the HTTP-Client output.');
+    return;
+  }
+  const bridge = path.join(mcpDir(), 'bridge.js');
+  const CLAUDE = 'Copy Command for Claude Code';
+  const JSON_CONFIG = 'Copy JSON Configuration';
+  const choice = await vscode.window.showInformationMessage(
+    'The MCP server is on. Connect your agent once: run the command for Claude Code in a terminal, or add the JSON configuration to another agent. Node.js has to be installed.',
+    CLAUDE, JSON_CONFIG);
+  if (choice === CLAUDE) {
+    await vscode.env.clipboard.writeText(`claude mcp add --scope user http-client -- node "${bridge}"`);
+  } else if (choice === JSON_CONFIG) {
+    await vscode.env.clipboard.writeText(JSON.stringify({ mcpServers: { 'http-client': { command: 'node', args: [bridge] } } }, null, 2));
+  } else {
+    return;
+  }
+  vscode.window.setStatusBarMessage('$(check) Copied', 3000);
+}
+
+async function resetAgentPermissions() {
+  await ctxGlobal.workspaceState.update(AGENT_PERMISSIONS, []);
+  vscode.window.showInformationMessage('AI agents have to ask again before they send requests in this workspace.');
 }
 
 // ------------------------------------------------------------------ editor features
@@ -1056,14 +1219,25 @@ function activate(context) {
       resolveAuthToken.clear();
       vscode.window.setStatusBarMessage('$(check) OAuth2 tokens cleared; the next request requires login', 3000);
     }),
+    ...registerAgentTools(),
+    { dispose: stopMcpServer },
+    vscode.workspace.onDidChangeConfiguration(e => { if (e.affectsConfiguration('httpClient.mcp')) updateMcpServer(); }),
+    vscode.workspace.onDidChangeWorkspaceFolders(updateMcpServer),
+    vscode.commands.registerCommand('httpClient.setUpMcp', setUpMcp),
+    vscode.commands.registerCommand('httpClient.resetAgentPermissions', resetAgentPermissions),
     vscode.commands.registerCommand('httpClient.clearCookies', () => {
       cookieJar.clear();
       persistState();
       vscode.window.setStatusBarMessage('$(check) Cookies cleared', 3000);
     })
   );
+  deactivated = false;
+  updateMcpServer();
 }
 
-function deactivate() {}
+function deactivate() {
+  deactivated = true; // a server that is just starting is not kept
+  stopMcpServer();
+}
 
 module.exports = { activate, deactivate };

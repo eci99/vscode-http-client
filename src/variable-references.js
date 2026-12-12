@@ -336,4 +336,4 @@ function buildIndex({ httpFiles, envFiles, readLinked }) {
   };
 }
 
-module.exports = { buildIndex, httpOccurrences, envOccurrences };
+module.exports = { SETTINGS, buildIndex, httpOccurrences, envOccurrences };

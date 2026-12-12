@@ -14,6 +14,8 @@ const { resolveDynamic, describeVariable } = require('../src/variables');
 const intellisense = require('../src/intellisense');
 const { fileReferences, movedReferenceEdits } = require('../src/file-references');
 const { buildIndex } = require('../src/variable-references');
+const { createAgentTools, secretValues } = require('../src/agent-tools');
+const { createRpcHandler, startServer } = require('../src/mcp-server');
 const visual = require('../src/visual-model');
 const envs = require('../src/env-model');
 const { createAuthProvider } = require('../src/auth');
@@ -958,6 +960,224 @@ test('intellisense: variable names in scripts', () => {
   assert.strictEqual(names("client.variables.request.set('"), 'request');
   assert.strictEqual(names('request.variables.get("'), 'request');
   assert.strictEqual(names('client.global.headers.set("'), undefined);
+});
+
+// ---------- tools for AI agents
+
+const AGENT_DIR = path.join(tmp, 'agent');
+fs.mkdirSync(path.join(AGENT_DIR, 'ws', 'sub'), { recursive: true });
+fs.writeFileSync(path.join(AGENT_DIR, 'outside.http'), 'GET http://x\n');
+fs.symlinkSync(path.join(AGENT_DIR, 'outside.http'), path.join(AGENT_DIR, 'ws', 'link.http'));
+fs.writeFileSync(path.join(AGENT_DIR, 'ws', 'note.txt'), '');
+fs.writeFileSync(path.join(AGENT_DIR, 'ws', 'sub', 'a.http'),
+  '### Login\n# @name login\nPOST {{base}}/login\n\n### Same\nGET {{base}}/1\n\n### Same\nGET {{base}}/2\n\n###\nDELETE {{base}}/3\n');
+
+const okResult = (over = {}, response = {}) => ({
+  title: 'login', tests: [], logs: [], missing: [], error: null, savedTo: null,
+  request: { method: 'POST', url: 'http://x/login', headers: [] },
+  response: { status: 200, statusText: 'OK', headers: [], setCookies: [], durationMs: 1, mimeType: 'text/plain', text: 'ok', parsedBody: 'ok', bodyBuffer: Buffer.from('ok'), ...response },
+  ...over
+});
+function agentTools(over = {}) {
+  const ws = path.join(AGENT_DIR, 'ws');
+  const calls = { approve: [], send: [] };
+  const tools = createAgentTools({
+    isTrusted: () => true, folders: () => [ws], listFiles: async () => [path.join(ws, 'sub', 'a.http')],
+    readFile: f => fs.readFileSync(f, 'utf8'), hasUnsavedChanges: () => false,
+    environments: () => ({ names: ['dev', 'prod'], selected: 'dev', variables: env => (env === 'dev' ? ['base', 'password'] : ['base']), secrets: () => [] }),
+    approve: async r => { calls.approve.push(r); return true; },
+    send: async r => { calls.send.push(r); return { result: okResult(), tokens: [] }; },
+    ...over
+  });
+  return { tools, calls, send: (request, more) => tools.call('httpclient_send_request', { file: 'sub/a.http', request, ...more }) };
+}
+
+test('agents: list requests and environments', async () => {
+  const { tools } = agentTools();
+  const list = await tools.call('httpclient_list_requests', {});
+  assert.deepStrictEqual(list, { isError: false, text: 'sub/a.http\n  line 3: login – POST {{base}}/login\n  line 6: Same – GET {{base}}/1\n  line 9: Same – GET {{base}}/2\n  line 12: DELETE {{base}}/3' });
+  assert.strictEqual((await tools.call('httpclient_list_requests', { file: 'sub/a.http' })).text, list.text);
+  assert.strictEqual((await tools.call('httpclient_list_environments', { file: 'sub/a.http' })).text,
+    'dev (selected): base, password\nprod: base');
+});
+
+test('agents: which request is sent', async () => {
+  const { send, calls } = agentTools();
+  const sent = async (...args) => {
+    const r = await send(...args);
+    return r.isError ? r.text : `${calls.send[calls.send.length - 1].req.method} ${calls.send[calls.send.length - 1].environment}`;
+  };
+  assert.strictEqual(await sent('login'), 'POST dev');
+  assert.strictEqual(await sent('Login'), 'POST dev', 'the title');
+  assert.strictEqual(await sent('12', { environment: 'prod' }), 'DELETE prod');
+  assert.strictEqual(await sent(6), 'GET dev');
+  assert.ok(/more than one.*line 6.*line 9/is.test(await sent('Same')));
+  assert.ok(/no request.*line 3: login/is.test(await sent('nope')));
+  assert.ok(/no request/i.test(await sent('99')));
+  assert.ok(/not found.*dev, prod/i.test(await sent('login', { environment: 'test' })));
+  assert.ok(/"request"/.test(await sent(undefined)));
+});
+
+test('agents: files outside the workspace, untrusted workspaces and denied requests', async () => {
+  const { tools, calls } = agentTools();
+  const refused = async (file, reason) => {
+    const r = await tools.call('httpclient_send_request', { file, request: '1' });
+    assert.ok(r.isError && reason.test(r.text), r.text);
+  };
+  await refused('../outside.http', /not in the workspace/);
+  await refused(path.join(AGENT_DIR, 'outside.http'), /not in the workspace/);
+  await refused('link.http', /not in the workspace/);
+  await refused('note.txt', /\.http/);
+  await refused('missing.http', /not found/i);
+  await refused(undefined, /"file"/);
+  assert.deepStrictEqual(calls, { approve: [], send: [] });
+  assert.ok((await tools.call('nope', {})).isError);
+  assert.ok(/trust/.test((await agentTools({ isTrusted: () => false }).send('login')).text));
+  const denied = agentTools({ approve: async () => false });
+  const r = await denied.send('login');
+  assert.ok(r.isError && /not allow/.test(r.text) && denied.calls.send.length === 0);
+});
+
+test('agents: one request at a time', async () => {
+  let running = 0, most = 0;
+  const { send } = agentTools({ send: async () => {
+    most = Math.max(most, ++running);
+    await new Promise(r => setTimeout(r, 5));
+    running--;
+    if (most === 1 && !send.failed) { send.failed = true; throw new Error('boom'); }
+    return { result: okResult(), tokens: [] };
+  } });
+  const results = await Promise.all([send('login'), send('login'), send('login')]);
+  assert.strictEqual(most, 1);
+  assert.deepStrictEqual(results.map(r => r.isError), [true, false, false], 'a failure does not block the next one');
+});
+
+test('agents: secrets are not in the output', async () => {
+  const secret = 'p/w "ä"';
+  const body = JSON.stringify({ echo: secret, url: encodeURIComponent(secret), basic: 'dXNlcjpwdw==', t: 'oauth-token', sid: 'cookie-1', short: 'abc' });
+  const { send } = agentTools({
+    environments: () => ({ names: ['dev'], selected: 'dev', variables: () => [], secrets: () => [secret, 'abc'] }),
+    send: async () => ({
+      tokens: ['oauth-token'],
+      result: okResult({
+        logs: [`log ${secret}`], tests: [{ name: 't', passed: false, error: `got ${secret}` }],
+        request: { method: 'GET', url: `http://x/?p=${encodeURIComponent(secret)}`, headers: [{ name: 'authorization', value: 'Basic dXNlcjpwdw==' }] }
+      }, {
+        headers: [{ name: 'x-echo', value: 'oauth-token' }, { name: 'set-cookie', value: 'sid=cookie-1; Path=/' }, { name: 'set-cookie', value: 'a=b' }],
+        setCookies: ['sid=cookie-1; Path=/', 'a=b'], text: body, parsedBody: JSON.parse(body), mimeType: 'application/json', bodyBuffer: Buffer.from(body)
+      })
+    })
+  });
+  const { text } = await send('login');
+  for (const leaked of [secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret), 'dXNlcjpwdw==', 'oauth-token', 'cookie-1', 'a=b']) {
+    assert.ok(!text.includes(leaked), `${leaked} in\n${text}`);
+  }
+  assert.ok(text.includes('set-cookie: sid=***; Path=/') && text.includes('"short": "abc"'), text);
+  const failed = await agentTools({
+    environments: () => ({ names: [], selected: null, variables: () => [], secrets: () => [secret] }),
+    send: async () => { throw new Error(`cannot reach ${secret}`); }
+  }).send('login');
+  assert.strictEqual(failed.text, 'cannot reach ***');
+
+  assert.deepStrictEqual(secretValues({
+    dev: { password: 'secret', pin: 12345, ok: true, nested: { a: ['deep'] }, full: 'x-{{password}}',
+      Security: { Auth: { a: { Type: 'OAuth2', 'Token URL': 'http://t', 'Client Secret': 'cs-1' } } } }
+  }, v => v.replace('{{password}}', 'secret')).sort(), ['12345', 'cs-1', 'deep', 'secret', 'x-secret']);
+});
+
+test('agents: long bodies are cut, unsaved changes are mentioned', async () => {
+  const text = 'x'.repeat(50000);
+  const { send } = agentTools({ hasUnsavedChanges: () => true, send: async () => ({ tokens: [], result: okResult({}, { text, parsedBody: text, bodyBuffer: Buffer.from(text) }) }) });
+  const r = await send('login');
+  assert.ok(r.text.length < 21000 && /20000 of 50000 characters/.test(r.text) && /unsaved/.test(r.text) && r.text.includes('HTTP/1.1 200 OK'));
+});
+
+const RPC_TOOLS = [{ name: 'echo', description: 'd', inputSchema: { type: 'object' } }];
+const rpcHandler = label => createRpcHandler({
+  version: '1.2.3', tools: RPC_TOOLS,
+  call: async (name, args) => {
+    if (args.wait) await new Promise(r => setTimeout(r, args.wait));
+    return { text: `${label}:${name}:${args.v}`, isError: false };
+  }
+});
+
+test('mcp: protocol', async () => {
+  const handle = rpcHandler('w');
+  const rpc = async m => JSON.parse(await handle(typeof m === 'string' ? m : JSON.stringify({ jsonrpc: '2.0', id: 1, ...m })));
+  const init = (await rpc({ method: 'initialize', params: { protocolVersion: '2025-03-26' } })).result;
+  assert.deepStrictEqual([init.protocolVersion, init.capabilities, init.serverInfo.version], ['2025-03-26', { tools: {} }, '1.2.3']);
+  assert.strictEqual((await rpc({ method: 'initialize', params: { protocolVersion: '1999-01-01' } })).result.protocolVersion, '2025-06-18');
+  assert.deepStrictEqual((await rpc({ method: 'ping' })).result, {});
+  assert.deepStrictEqual((await rpc({ method: 'tools/list' })).result, { tools: RPC_TOOLS });
+  assert.deepStrictEqual((await rpc({ method: 'tools/call', params: { name: 'echo', arguments: { v: 1 } } })).result,
+    { content: [{ type: 'text', text: 'w:echo:1' }], isError: false });
+  assert.strictEqual((await rpc({ method: 'nope' })).error.code, -32601);
+  assert.strictEqual((await rpc('{')).error.code, -32700);
+  assert.strictEqual((await rpc('[]')).error.code, -32600);
+  assert.strictEqual((await rpc({ method: 'tools/call' })).error.code, -32602);
+  assert.strictEqual(await handle('{"jsonrpc":"2.0","method":"notifications/initialized"}'), undefined);
+});
+
+// The bridge as the agent starts it, with a line-based client.
+function startBridge(dir, cwd) {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.copyFileSync(path.join(__dirname, '..', 'mcp', 'bridge.js'), path.join(dir, 'bridge.js'));
+  const env = { ...process.env, HTTP_CLIENT_MCP_WAIT_MS: '1500' };
+  delete env.CLAUDE_PROJECT_DIR;
+  const child = require('child_process').spawn(process.execPath, [path.join(dir, 'bridge.js')], { cwd, env, stdio: ['pipe', 'pipe', 'inherit'] });
+  const waiting = new Map();
+  require('readline').createInterface({ input: child.stdout }).on('line', l => { const m = JSON.parse(l); waiting.get(m.id)(m); });
+  let id = 0;
+  const call = args => new Promise(resolve => {
+    waiting.set(++id, resolve);
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'echo', arguments: args } })}\n`);
+  });
+  return { child, call, text: async args => { const m = await call(args); return m.result ? m.result.content[0].text : `error: ${m.error.message}`; } };
+}
+
+test('mcp: the bridge finds the window of the folder and reconnects', async () => {
+  const dir = path.join(tmp, 'mcp');
+  const outer = path.join(AGENT_DIR, 'ws');
+  const inner = path.join(outer, 'sub');
+  const open = (folder, label) => startServer({ dir, folders: [folder], handle: rpcHandler(label) });
+  fs.mkdirSync(dir, { recursive: true });
+  // Left over from a window that crashed
+  fs.writeFileSync(path.join(dir, 'dead.json'), JSON.stringify({ pid: process.pid, socket: path.join(dir, 'gone.sock'), token: 'x', folders: [inner] }));
+  fs.writeFileSync(path.join(dir, 'dead2.json'), JSON.stringify({ pid: 2 ** 22 + 1, socket: 'x', token: 'x', folders: [inner] }));
+  const bridge = startBridge(dir, inner);
+  try {
+    const first = bridge.text({ v: 'ä' }); // sent before VS Code is ready
+    await new Promise(r => setTimeout(r, 300));
+    const a = await open(outer, 'outer');
+    if (process.platform !== 'win32') assert.strictEqual(fs.statSync(dir).mode & 0o777, 0o700);
+    assert.ok(!fs.existsSync(path.join(dir, 'dead2.json')), 'the process is gone');
+    assert.strictEqual(await first, 'outer:echo:ä');
+    const b = await open(inner, 'inner');
+    const cut = bridge.text({ v: 2, wait: 3000 });
+    await new Promise(r => setTimeout(r, 100));
+    a.dispose(); // the window is closed or reloaded during a call
+    assert.ok(/error: .*closed/.test(await cut));
+    assert.strictEqual(await bridge.text({ v: 3 }), 'inner:echo:3');
+    b.setFolders([path.join(AGENT_DIR, 'other')]);
+    b.dispose();
+    assert.deepStrictEqual(fs.readdirSync(dir).filter(f => !/^dead|bridge/.test(f)), []);
+    assert.ok(/error: .*VS Code/.test(await bridge.text({ v: 4 })));
+  } finally {
+    bridge.child.kill();
+  }
+});
+
+test('mcp: a connection without the token is closed', async () => {
+  const dir = path.join(tmp, 'mcp2');
+  const s = await startServer({ dir, folders: ['/w'], handle: rpcHandler('w') });
+  const record = JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir).find(f => f.endsWith('.json'))), 'utf8'));
+  const received = await new Promise((resolve, reject) => {
+    let data = '';
+    const c = require('net').connect(record.socket, () => c.write('{"token":"wrong"}\n{"jsonrpc":"2.0","id":1,"method":"ping"}\n'));
+    c.on('data', d => { data += d; }).on('close', () => resolve(data)).on('error', reject);
+  });
+  assert.strictEqual(received, '');
+  s.dispose();
 });
 
 server.listen(0, '127.0.0.1', async () => {

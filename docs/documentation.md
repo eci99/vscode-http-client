@@ -769,6 +769,42 @@ workspace and survives a restart.
 The *HTTP-Client* output channel logs every request with time, method, URL, status and duration,
 followed by script output and test results (`# @no-log` leaves out the request line).
 
+### AI agents
+
+AI agents can use three tools. They work in the VS Code window that has the folder open, with its
+selected environment, OAuth2 logins, cookies and global variables:
+
+| Tool | What it does |
+| --- | --- |
+| `httpclient_list_requests` | Lists the requests of one or all `.http` files, with `{{variables}}` unresolved. |
+| `httpclient_list_environments` | Lists the environments of a file and the names of their variables, without values. |
+| `httpclient_send_request` | Sends a request, found by `# @name`, title or line number, optionally with another environment. Returns the response, test results and script output. |
+
+**Claude Code and other MCP clients:** run **HTTP-Client: Set Up MCP Server for AI Agents**. It turns on
+`httpClient.mcp.enabled` and copies the command that connects Claude Code, or a JSON configuration for
+other agents. This is needed once. The agent starts `~/.http-client-mcp/bridge.js` with Node.js, which
+finds the window by the folder the agent works in. No network port is opened.
+
+**Agent mode of VS Code** (1.95 or later): the tools are available without setup.
+
+The response also appears in the response tab and the log. Agents work with the saved files: unsaved
+changes in an editor are not sent, and the result says so. Sending does not change the selected
+environment or **Resend Last Request**.
+
+**Permission.** Before an agent sends a request, VS Code asks: *Allow Once*, *Always Allow* for this
+environment, or *Deny*. Without an answer within two minutes the request is not sent. Always allowed
+environments are remembered per workspace; **HTTP-Client: Reset Permissions of AI Agents** forgets them.
+Allow environments such as `prod` only once at a time.
+
+**Secrets.** In what the agent gets, `***` replaces the values of `http-client.private.env.json` (from
+4 characters), OAuth2 tokens, sent `Authorization` values and cookies. Bodies are cut after 20,000
+characters.
+
+This protects against mistakes, not against an agent that acts maliciously: an agent that can read your
+files can also read the private environment file, and one that can write them can change a request or
+script that you allowed. Scripts are not isolated from your system. Other secrets that a server returns,
+such as a token in a login response, are visible to the agent.
+
 ## 11. The response tab
 
 All requests share one tab, *HTTP-Client: response*. It opens beside the editor (setting
@@ -962,6 +998,8 @@ All commands are in the Command Palette under **HTTP-Client**.
 | Clear Global Variables | – |
 | Clear OAuth2 Tokens | – |
 | Clear Cookies | – |
+| Set Up MCP Server for AI Agents | – |
+| Reset Permissions of AI Agents | – |
 | Open Documentation | – |
 | Open in Visual Editor | – |
 | Open in Text Editor | – (in the visual editor) |
@@ -978,6 +1016,7 @@ Shortcuts can be changed in *Preferences: Open Keyboard Shortcuts*.
 | `httpClient.responseViewColumn` | `beside` | Show the response `beside` the editor or in the `active` column. |
 | `httpClient.updatePathsOnFileMove` | `prompt` | Update the paths after `<`, `<@`, `>` and `>>` when files or folders are moved or renamed: `prompt`, `always` or `never`. |
 | `httpClient.prettyPrintJson` | `true` | Pretty-print JSON responses. |
+| `httpClient.mcp.enabled` | `false` | Run the MCP server for AI agents (user setting only). |
 
 ## 14. Differences from the IntelliJ HTTP Client
 

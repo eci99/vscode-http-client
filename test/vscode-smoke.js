@@ -9,6 +9,10 @@ const os = require('os');
 const path = require('path');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'http-client-ws-'));
+// The MCP server puts its files into the home directory.
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hc-'));
+process.env.HOME = process.env.USERPROFILE = home;
+const settings = {};
 const commands = {};
 const providers = {};
 const shown = [];
@@ -46,6 +50,9 @@ const vscode = {
   DiagnosticSeverity: { Error: 0 },
   DocumentSymbol: class { constructor(name, detail, kind, range, selectionRange) { Object.assign(this, { name, detail, kind, range, selectionRange }); } },
   SymbolKind: { Function: 11 },
+  ConfigurationTarget: { Global: 1 },
+  LanguageModelTextPart: class { constructor(value) { this.value = value; } },
+  LanguageModelToolResult: class { constructor(content) { this.content = content; } },
   Location: class { constructor(uri, range) { this.uri = uri; this.range = range; } },
   DocumentHighlight: class { constructor(range, kind) { this.range = range; this.kind = kind; } },
   DocumentHighlightKind: { Read: 1, Write: 2 },
@@ -118,7 +125,10 @@ const vscode = {
   workspace: {
     workspaceFolders: [{ uri: Uri.file(dir) }],
     getWorkspaceFolder: () => ({ uri: Uri.file(dir) }),
-    getConfiguration: () => ({ get: (k, d) => d }),
+    isTrusted: true,
+    getConfiguration: () => ({ get: (k, d) => (k in settings ? settings[k] : d), update: async (k, v) => { settings[k] = v; } }),
+    onDidChangeConfiguration: () => ({}),
+    onDidChangeWorkspaceFolders: () => ({}),
     textDocuments: [],
     fs: {
       isWritableFileSystem: scheme => scheme === 'file',
@@ -185,7 +195,13 @@ server.listen(0, '127.0.0.1', async () => {
     vscode.workspace.textDocuments.push(doc);
 
     const ext = require('../extension');
-    ext.activate({ subscriptions: [], extensionUri: Uri.file(path.join(__dirname, '..')), workspaceState: { get: (k, d) => state.has(k) ? state.get(k) : d, update: async (k, v) => state.set(k, v) } });
+    const activate = () => ext.activate({ subscriptions: [], extensionUri: Uri.file(path.join(__dirname, '..')), workspaceState: { get: (k, d) => state.has(k) ? state.get(k) : d, update: async (k, v) => state.set(k, v) } });
+
+    activate(); // a version of VS Code without language model tools
+    const lmTools = {};
+    vscode.lm = { registerTool: (name, tool) => { lmTools[name] = tool; return {}; } };
+    activate();
+    assert.ok(!fs.existsSync(path.join(home, '.http-client-mcp')), 'the MCP server is off by default');
 
     // choose environment "dev" directly
     state.set('httpClient.env', 'dev');
@@ -307,6 +323,74 @@ server.listen(0, '127.0.0.1', async () => {
     await commands['httpClient.copyAsCurl']();
     assert.ok(clipboard.includes(`http://127.0.0.1:${port}/a`) && clipboard.includes('Authorization: s3'), clipboard);
 
+    // AI agents: asked per environment, the answer "always" is remembered
+    const asked = [];
+    let reply;
+    const showWarning = vscode.window.showWarningMessage;
+    vscode.window.showWarningMessage = async (message, ...buttons) => { asked.push(message); return typeof reply === 'function' ? reply(buttons) : reply; };
+    const agent = async input => {
+      try { return (await lmTools.httpclient_send_request.invoke({ input })).content[0].value; } catch (e) { return `error: ${e.message}`; }
+    };
+    const requestA = { file: 'api.http', request: 'A' };
+    const confirmation = lmTools.httpclient_send_request.prepareInvocation({ input: requestA }).confirmationMessages.message;
+    assert.ok(confirmation.includes('GET http://{{host}}/a') && confirmation.includes('dev'), confirmation);
+    assert.strictEqual(lmTools.httpclient_send_request.prepareInvocation({ input: {} }), undefined);
+    const lastRunBefore = state.get('httpClient.lastRun');
+    const savesBefore = vscode.workspace.saveAllCalls;
+    const hitsBeforeAgent = hits;
+    for (reply of ['Deny', undefined]) assert.ok(/error: .*not allow/.test(await agent(requestA)));
+    const realTimeout = global.setTimeout;
+    reply = () => new Promise(() => {}); // nobody answers
+    global.setTimeout = (f, ms, ...args) => realTimeout(f, ms >= 60000 ? 0 : ms, ...args);
+    assert.ok(/error: .*not allow/.test(await agent(requestA)));
+    global.setTimeout = realTimeout;
+    assert.strictEqual(hits, hitsBeforeAgent);
+    reply = 'Allow Once';
+    const agentResult = await agent(requestA);
+    assert.ok(agentResult.includes('✓ ok') && agentResult.includes('HTTP/1.1 200') && agentResult.includes('"auth": "s3"'), agentResult);
+    assert.ok(providers.content.provideTextDocumentContent(shown[0].uri).startsWith('// A\n'), 'shown in the response tab too');
+    assert.strictEqual(asked.length, 4);
+    reply = buttons => buttons[1];
+    await agent(requestA);
+    reply = 'Deny';
+    assert.ok((await agent(requestA)).includes('HTTP/1.1 200'), 'allowed for good');
+    assert.strictEqual(asked.length, 5);
+    // Another environment is asked for again and does not change the selected one
+    const envFile = path.join(dir, 'http-client.env.json');
+    const envText = fs.readFileSync(envFile, 'utf8');
+    fs.writeFileSync(envFile, JSON.stringify({ dev: { host: `127.0.0.1:${port}` }, other: { host: `127.0.0.1:${port}`, secret: 'public' } }));
+    assert.ok(/not allow/.test(await agent({ ...requestA, environment: 'other' })));
+    reply = 'Allow Once';
+    assert.ok((await agent({ ...requestA, environment: 'other' })).includes('"auth": "***"'), 'sent credentials are masked');
+    assert.strictEqual(state.get('httpClient.env'), 'dev');
+    fs.writeFileSync(envFile, envText);
+    reply = 'Deny';
+    await commands['httpClient.resetAgentPermissions']();
+    assert.ok(/not allow/.test(await agent(requestA)));
+    vscode.workspace.isTrusted = false;
+    assert.ok(/trust/.test(await agent(requestA)));
+    vscode.workspace.isTrusted = true;
+    assert.deepStrictEqual([state.get('httpClient.lastRun'), vscode.workspace.saveAllCalls], [lastRunBefore, savesBefore]);
+
+    // The MCP server: set up by the command, gone after deactivation
+    vscode.window.showInformationMessage = async (m, button) => button;
+    await commands['httpClient.setUpMcp']();
+    const mcp = path.join(home, '.http-client-mcp');
+    assert.strictEqual(clipboard, `claude mcp add --scope user http-client -- node "${path.join(mcp, 'bridge.js')}"`);
+    const bridge = require('child_process').spawn(process.execPath, [path.join(mcp, 'bridge.js')], { cwd: dir, env: { ...process.env, CLAUDE_PROJECT_DIR: dir }, stdio: ['pipe', 'pipe', 'inherit'] });
+    let answers = '';
+    bridge.stdout.on('data', d => { answers += d; });
+    const rpc = (id, method, params) => `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
+    bridge.stdin.end(rpc(1, 'initialize', {}) + rpc(2, 'tools/list') + rpc(3, 'tools/call', { name: 'httpclient_list_requests', arguments: { file: 'api.http' } }));
+    await new Promise(r => bridge.on('close', r));
+    const byId = Object.fromEntries(answers.trim().split('\n').map(l => JSON.parse(l)).map(m => [m.id, m.result]));
+    assert.strictEqual(byId[1].serverInfo.name, 'http-client');
+    assert.deepStrictEqual(byId[2].tools.map(t => [t.name, typeof t.description, t.inputSchema.type]), Object.keys(lmTools).map(n => [n, 'string', 'object']));
+    assert.ok(byId[3].content[0].text.includes('A – GET http://{{host}}/a'), byId[3].content[0].text);
+    ext.deactivate();
+    assert.deepStrictEqual(fs.readdirSync(mcp), ['bridge.js']);
+    vscode.window.showWarningMessage = showWarning;
+
     // Visual editor: the webview gets the blocks, edits change only their block
     const vdoc = {
       uri: Uri.file(path.join(dir, 'visual.http')), languageId: 'http-client', version: 1, eol: 1,
@@ -399,5 +483,6 @@ server.listen(0, '127.0.0.1', async () => {
   } finally {
     server.close();
     fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });

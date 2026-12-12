@@ -2,7 +2,7 @@
   "name": "http-client-ij-style",
   "displayName": "HTTP-Client (IntelliJ style)",
   "description": "A complete REST client compatible with the IntelliJ HTTP Client: requests and environments in plain-text .http and JSON files that can also be edited visually. Variables, scripts, tests, cookies, GraphQL.",
-  "version": "0.1.18",
+  "version": "0.1.19",
   "publisher": "eci99",
   "license": "MIT",
   "icon": "images/icon.png",
@@ -187,6 +187,16 @@
         "category": "HTTP-Client"
       },
       {
+        "command": "httpClient.setUpMcp",
+        "title": "Set Up MCP Server for AI Agents",
+        "category": "HTTP-Client"
+      },
+      {
+        "command": "httpClient.resetAgentPermissions",
+        "title": "Reset Permissions of AI Agents",
+        "category": "HTTP-Client"
+      },
+      {
         "command": "httpClient.openDocumentation",
         "title": "Open Documentation",
         "category": "HTTP-Client",
@@ -331,9 +341,86 @@
           "type": "boolean",
           "default": true,
           "description": "Save all modified files before a request is sent (untitled files are not saved)."
+        },
+        "httpClient.mcp.enabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "markdownDescription": "Let AI agents such as Claude Code list and send the requests of this window through an MCP server. **HTTP-Client: Set Up MCP Server for AI Agents** turns it on and shows how to connect an agent. Before an agent sends a request with an environment for the first time, VS Code asks."
         }
       }
-    }
+    },
+    "languageModelTools": [
+      {
+        "name": "httpclient_list_requests",
+        "displayName": "List HTTP Requests",
+        "toolReferenceName": "httpRequests",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(list-unordered)",
+        "userDescription": "List the requests in the .http files of the workspace",
+        "modelDescription": "Lists the HTTP requests defined in the .http and .rest files of the workspace, with line number, name or title, method and URL. {{variables}} are not resolved. Use it to find out what can be sent with httpclient_send_request.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "file": {
+              "type": "string",
+              "description": "Path of the .http or .rest file, relative to the workspace folder or absolute. Omit it to list all files."
+            }
+          }
+        }
+      },
+      {
+        "name": "httpclient_list_environments",
+        "displayName": "List HTTP Environments",
+        "toolReferenceName": "httpEnvironments",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(globe)",
+        "userDescription": "List the environments of a .http file",
+        "modelDescription": "Lists the environments (such as dev or prod) that a .http file can be sent with, which one is selected in VS Code, and the names of their variables. Values are not shown.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "file": {
+              "type": "string",
+              "description": "Path of the .http or .rest file, relative to the workspace folder or absolute."
+            }
+          },
+          "required": [
+            "file"
+          ]
+        }
+      },
+      {
+        "name": "httpclient_send_request",
+        "displayName": "Send HTTP Request",
+        "toolReferenceName": "httpSend",
+        "canBeReferencedInPrompt": true,
+        "icon": "$(play)",
+        "userDescription": "Send a request from a .http file",
+        "modelDescription": "Sends one request from a .http file, as the user would in VS Code: with the variables of the environment, pre-request scripts, OAuth2 login, cookies and response handlers. Returns status, headers, body, test results and script output; secrets are masked as ***. The saved version of the file is sent. Global variables and cookies are kept, so send a login request before the requests that need it. This is a real request and can change data on the server. The user may be asked for permission first; if they refuse, do not try again without asking them.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "file": {
+              "type": "string",
+              "description": "Path of the .http or .rest file, relative to the workspace folder or absolute."
+            },
+            "request": {
+              "type": "string",
+              "description": "Name (# @name), title (text after ###) or line number of the request."
+            },
+            "environment": {
+              "type": "string",
+              "description": "Name of the environment. Default: the one selected in VS Code."
+            }
+          },
+          "required": [
+            "file",
+            "request"
+          ]
+        }
+      }
+    ]
   },
   "scripts": {
     "test": "node test/run-tests.js",

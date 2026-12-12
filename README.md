@@ -1,4 +1,4 @@
-# HTTP-Client (IntelliJ style)
+# HTTP-Client (with MCP)
 
 A complete **REST client** for VS Code, compatible with the **IntelliJ HTTP Client**.
 Requests live in plain-text `.http` / `.rest` files and environments in `http-client.env.json`
@@ -161,7 +161,8 @@ All commands are in the Command Palette under **HTTP-Client**:
 *Send Request*, *Run All Requests in File*, *Resend Last Request*, *Pick and Send Request…*,
 *Select Environment*, *Edit Environments*, *Copy Request as cURL*, *Create Environment File*,
 *Show Global Variables*, *Clear Global Variables*, *Clear Cookies*, *Open Documentation*,
-*Open in Visual Editor*, *Open in Text Editor*.
+*Open in Visual Editor*, *Open in Text Editor*, *Set Up MCP Server for AI Agents*,
+*Reset Permissions of AI Agents*.
 
 ## Environments
 
@@ -187,6 +188,19 @@ all environments; the private file overrides the public one.
   both files as one table – variables × environments, 🔒 for private values – and saves every
   change right away. Details: [Editing environments in a table](docs/documentation.md#editing-environments-in-a-table).
 
+## AI agents
+
+Agents such as Claude Code can send the requests of your `.http` files and read the result, including
+tests – with the selected environment, OAuth2 logins and cookies of VS Code.
+
+1. Run **HTTP-Client: Set Up MCP Server for AI Agents** and copy the command for Claude Code or the
+   JSON configuration for another agent (requires Node.js).
+2. Keep the folder open in VS Code while the agent works in it.
+
+The agent mode of VS Code has the tools without setup. VS Code asks before a request is sent, per
+environment, and secrets are masked. What this protects against and what not:
+[AI agents](docs/documentation.md#ai-agents).
+
 ## Settings
 
 | Setting | Default | Description |
@@ -197,6 +211,7 @@ all environments; the private file overrides the public one.
 | `httpClient.responseViewColumn` | `beside` | Show the response `beside` the editor or in the `active` column. |
 | `httpClient.updatePathsOnFileMove` | `prompt` | Update the paths after `<`, `<@`, `>` and `>>` when files or folders are moved or renamed: `prompt`, `always` or `never`. |
 | `httpClient.prettyPrintJson` | `true` | Pretty-print JSON responses. |
+| `httpClient.mcp.enabled` | `false` | Run the MCP server for AI agents (user setting only). |
 
 ## Supported IntelliJ features
 
