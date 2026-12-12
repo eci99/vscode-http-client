@@ -119,11 +119,15 @@ Completion (`Ctrl+Space`) and hovers depend on where the cursor is:
   `$random.`, `jwt.`, `crypto.` including chains like
   `crypto.hmac.sha256().withTextSecret(key).digest().toHex()`, and `btoa`, `atob`,
   `URLSearchParams`, `$uuid`, `$timestamp`, `$env` … Methods are inserted with their
-  arguments as a snippet. In `client.global.get("…")` the names of the global variables are
-  suggested, in `request.environment.get("…")` those of the environment variables. Hover shows
+  arguments as a snippet. In calls that take a variable name, such as `client.global.get("…")` or
+  `request.environment.get("…")`, the names of the matching variables are suggested. Hover shows
   the documentation.
 * **`{{`:** variables with their current value (see [Variable precedence](#variable-precedence));
   **`<`, `<@`, `>`, `>>`:** file paths (see [File references](#file-references)).
+
+**Go to Definition** (`F12`), **Find All References** (`Shift+F12`) and **Rename Symbol** (`F2`) work
+for variables across all `.http` files, the environment files and scripts. Details:
+[Definition, references and rename](docs/documentation.md#definition-references-and-rename).
 
 Suggestions and hovers explain what an element does – also for methods, `###`, `@name =`, header
 values and the markers `<`, `>`, `>>` – and link to the matching section of the
@@ -202,7 +206,7 @@ all environments; the private file overrides the public one.
 | Short form without method (`https://example.com` = `GET`), `HTTP/1.1` / `HTTP/2` after the URL | ✓ (the version is not enforced; Node's `fetch` uses HTTP/1.1) |
 | `▶ Send Request` per request, *Run all requests* | ✓ CodeLens, context menu, shortcuts |
 | `http-client.env.json` + `http-client.private.env.json` (incl. `$shared`) | ✓ |
-| `{{variables}}`, in-place variables `@name = value` | ✓ incl. completion and hover |
+| `{{variables}}`, in-place variables `@name = value` | ✓ incl. completion, hover, go to definition, references and rename |
 | Completion of methods, headers, header values, tags and the script API | ✓ incl. hover |
 | Dynamic variables `{{$uuid}}`, `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$randomInt}}`, `{{$random.integer(a,b)}}`, `{{$random.alphabetic(n)}}`, `{{$random.email}}` …, `{{$env.NAME}}`, `{{$projectRoot}}` | ✓ (in scripts without braces: `$uuid`, `$env.USER` …) |
 | Pre-request scripts `< {% … %}` / `< script.js` with `request.variables.set()` | ✓ |

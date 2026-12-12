@@ -36,10 +36,19 @@ const HANDLER_START_RE = /^>(?!>)\s*(\{%|\S)/;
 const RESPONSE_FILE_RE = /^>>(!?)\s+(.+)$/;
 const BODY_FILE_RE = /^<(@?)\s+(\S.*)$/;
 
+/**
+ * Returns { requests, fileVariables, blocks }. `blocks` has one entry per ### block (the first one is
+ * what comes before the first ###) with the positions needed to find variables:
+ *   { startLine, endLine, fileScope,         – fileScope: its variables apply to the whole file
+ *     variables: [{ name, line, start, end }],
+ *     scripts: [{ code, line, character } | { file, line }],
+ *     substituted: [line, …] }               – lines in which {{variables}} are replaced when sending
+ */
 function parse(text) {
   const lines = text.split(/\r?\n/);
   const fileVariables = {};
   const requests = [];
+  const infos = [];
 
   // Split into blocks by ### separators
   const blocks = [];
@@ -59,12 +68,18 @@ function parse(text) {
     // Variables before the first ### apply to the whole file, those of a ### block only to its request.
     // A ### block without a request only defines variables; they apply to the whole file as well.
     const variables = {};
-    const req = parseBlock(block, variables);
+    const info = { variables: [], scripts: [], substituted: [] };
+    const req = parseBlock(block, variables, info);
     if (req) requests.push(req);
     if (index === 0 || !req) Object.assign(fileVariables, variables);
     else req.variables = variables;
+    const startLine = Math.max(block.separatorLine, 0);
+    infos.push({
+      startLine, endLine: block.lines.length ? block.lines[block.lines.length - 1].no : startLine,
+      fileScope: index === 0 || !req, ...info
+    });
   });
-  return { requests, fileVariables };
+  return { requests, fileVariables, blocks: infos };
 }
 
 function readScript(L, i, prefixLen) {
@@ -73,9 +88,10 @@ function readScript(L, i, prefixLen) {
     return { script: { file: first, line: L[i].no }, end: i };
   }
   let rest = first.slice(2);
+  const character = L[i].text.indexOf('{%') + 2; // where the code starts
   const closeIdx = rest.indexOf('%}');
   if (closeIdx >= 0) {
-    return { script: { code: rest.slice(0, closeIdx), line: L[i].no }, end: i };
+    return { script: { code: rest.slice(0, closeIdx), line: L[i].no, character }, end: i };
   }
   const codeLines = [rest];
   let j = i + 1;
@@ -88,10 +104,10 @@ function readScript(L, i, prefixLen) {
     }
     codeLines.push(t);
   }
-  return { script: { code: codeLines.join('\n'), line: L[i].no }, end: Math.min(j, L.length - 1) };
+  return { script: { code: codeLines.join('\n'), line: L[i].no, character }, end: Math.min(j, L.length - 1) };
 }
 
-function parseBlock(block, variables) {
+function parseBlock(block, variables, info) {
   const L = block.lines;
   const req = {
     title: block.title || null,
@@ -126,11 +142,14 @@ function parseBlock(block, variables) {
     if (COMMENT_RE.test(t)) continue;
     if ((m = t.match(FILE_VAR_RE))) {
       variables[m[1]] = m[2].trim();
+      const start = L[i].text.indexOf('@') + 1;
+      info.variables.push({ name: m[1], line: L[i].no, start, end: start + m[1].length });
       continue;
     }
     if (t.startsWith('<') && !t.startsWith('<@')) {
       const r = readScript(L, i, 1);
       req.preScripts.push(r.script);
+      info.scripts.push(r.script);
       i = r.end;
       continue;
     }
@@ -141,9 +160,11 @@ function parseBlock(block, variables) {
   // ---- Request line (+ continuation lines)
   let requestLine = L[i].text.trim();
   req.line = L[i].no;
+  info.substituted.push(L[i].no);
   i++;
   while (i < L.length && /^\s+[?&/#]/.test(L[i].text)) {
     requestLine += L[i].text.trim();
+    info.substituted.push(L[i].no);
     i++;
   }
   let rl = requestLine;
@@ -169,7 +190,9 @@ function parseBlock(block, variables) {
     if (HANDLER_START_RE.test(t) || RESPONSE_FILE_RE.test(t)) { inHandlers = true; break; }
     if (COMMENT_RE.test(t)) continue;
     const hm = t.match(HEADER_RE);
-    if (hm) req.headers.push({ name: hm[1].trim(), value: hm[2].trim() });
+    if (!hm) continue;
+    req.headers.push({ name: hm[1].trim(), value: hm[2].trim() });
+    info.substituted.push(L[i].no);
   }
 
   // ---- Body
@@ -178,6 +201,7 @@ function parseBlock(block, variables) {
       const raw = L[i].text;
       const t = raw.trim();
       if (HANDLER_START_RE.test(t) || RESPONSE_FILE_RE.test(t)) break;
+      info.substituted.push(L[i].no);
       const fm = raw.match(BODY_FILE_RE);
       if (fm) req.body.push({ type: 'file', path: fm[2].trim(), substitute: fm[1] === '@', line: L[i].no });
       else req.body.push({ type: 'text', value: raw });
@@ -196,11 +220,13 @@ function parseBlock(block, variables) {
     let m;
     if ((m = t.match(RESPONSE_FILE_RE))) {
       req.responseFile = { path: m[2].trim(), overwrite: m[1] === '!', line: L[i].no };
+      info.substituted.push(L[i].no);
       continue;
     }
     if (t.startsWith('>')) {
       const r = readScript(L, i, 1);
       req.handlers.push(r.script);
+      info.scripts.push(r.script);
       i = r.end;
     }
   }

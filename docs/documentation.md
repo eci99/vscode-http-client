@@ -866,11 +866,13 @@ Completion (`Ctrl+Space`) depends on where the cursor is:
 | After `# @` | tags, with description |
 | Header name | common headers; after choosing one, its typical values are suggested right away |
 | Header value | values for `Content-Type`, `Accept`, `Authorization`, `Accept-Encoding`, `Cache-Control`, `Connection`, … |
-| Inside `{{` | environment, in-place and global variables, dynamic variables |
+| Inside `{{` | environment, in-place and global variables, variables set by scripts of the file, dynamic variables |
 | After `<`, `<@`, `>`, `>>` | file paths relative to the `.http` file (after `>` only `.js` files) |
 | In scripts | the [script API](#8-script-api-reference), including chains like `crypto.hmac.sha256().withTextSecret(k).` |
-| In `client.global.get("…")` | names of global variables |
-| In `request.environment.get("…")` | names of environment variables |
+| In `client.global.get("…")`, `client.variables.global.get("…")` | names of global variables |
+| In `request.environment.get("…")`, `client.variables.environment.get("…")` | names of environment variables |
+| In `client.variables.file.get("…")` | names of in-place variables |
+| In `request.variables.get("…")`, `client.variables.request.get("…")` | names of variables that scripts of the request set |
 
 Methods of the script API are inserted as snippets with their arguments. Every suggestion has a
 description (`Ctrl+Space` again, or the arrow next to it, shows it) and a **📖 Documentation**
@@ -886,6 +888,28 @@ link to the matching section of this page. Suggestions for variables show their 
   `>`, `>>`, `>>!` – what they do.
 
 Every hover ends with a **📖 Documentation** link to the matching section of this page.
+
+### Definition, references and rename
+
+With the cursor on a variable – in `{{name}}`, `@name =`, a script call such as
+`client.global.get("name")`, or a key in `http-client.env.json` / `http-client.private.env.json`:
+
+* **Go to Definition** (`F12`) opens the in-place variable of the request, otherwise the value of the
+  selected environment. If neither exists, all possible definitions are listed: other environments,
+  `client.global.set("name", …)`, `@name` of the file and `request.variables.set("name", …)`.
+* **Find All References** (`Shift+F12`) lists all places where the variable is defined or used.
+* **Rename Symbol** (`F2`) changes all of them; `Shift+Enter` shows a preview first. The changed files
+  stay open and unsaved until you save them (or send a request, see `httpClient.saveAllBeforeRequest`).
+
+All `.http` files of the workspace are searched, with their environment files, external scripts
+(`< ./script.js`) and body files included with `<@`. An in-place variable of a request is separate from
+other variables of the same name. Definitions that the same `{{name}}` can resolve to, depending on the
+environment, belong together and are renamed together.
+
+A variable cannot be renamed if it is dynamic or not defined anywhere, if the new name is already used
+for a variable there, or if an environment file is not valid JSON. Names that a script puts together
+(`client.global.set("id" + n, …)`) and files whose path contains a variable are not found. A value
+already stored with `client.global` keeps its old name until the request that sets it runs again.
 
 ### Help
 

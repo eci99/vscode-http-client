@@ -13,6 +13,7 @@ const { formatResults } = require('../src/format');
 const { resolveDynamic, describeVariable } = require('../src/variables');
 const intellisense = require('../src/intellisense');
 const { fileReferences, movedReferenceEdits } = require('../src/file-references');
+const { buildIndex } = require('../src/variable-references');
 const visual = require('../src/visual-model');
 const envs = require('../src/env-model');
 const { createAuthProvider } = require('../src/auth');
@@ -797,6 +798,166 @@ test('environment editor: table of the public and private file', () => {
   // JSON in the style of the file
   assert.strictEqual(envs.formatJson({ a: { b: 1 } }, '{\r\n    "x": {}\r\n}\r\n'), '{\r\n    "a": {\r\n        "b": 1\r\n    }\r\n}\r\n');
   assert.strictEqual(envs.formatJson({}, null), '{}\n');
+});
+
+// ---------- definition, references and rename of variables
+
+// An index over files given as { path: text }. .http files use the env files in `envDirs[path]` (default: /w).
+function variableIndex(files, envDirs = {}) {
+  const isEnv = f => /http-client(\.private)?\.env\.json$/.test(f);
+  const all = Object.keys(files);
+  return buildIndex({
+    httpFiles: all.filter(f => f.endsWith('.http')).map(f => ({ fsPath: f, text: files[f], envDir: envDirs[f] || '/w' })),
+    envFiles: all.filter(isEnv).map(f => ({ fsPath: f, text: files[f] })),
+    readLinked: f => files[f]
+  });
+}
+// The occurrence at the first (or n-th) place where `text` is found, at `offset` characters into it.
+function occurrenceIn(index, files, file, text, n = 0) {
+  let at = -1;
+  for (let i = 0; i <= n; i++) at = files[file].indexOf(text, at + 1);
+  assert.ok(at >= 0, `${text} in ${file}`);
+  const before = files[file].slice(0, at).split('\n');
+  return index.occurrenceAt(file, before.length - 1, before[before.length - 1].length);
+}
+function renamed(files, edits) {
+  const out = { ...files };
+  for (const file of Object.keys(files)) {
+    const lines = files[file].split('\n');
+    for (const e of edits.filter(x => x.fsPath === file).sort((a, b) => b.line - a.line || b.start - a.start)) {
+      lines[e.line] = lines[e.line].slice(0, e.start) + e.newText + lines[e.line].slice(e.end);
+    }
+    out[file] = lines.join('\n');
+  }
+  return out;
+}
+const rename = (files, file, text, newName, n = 0, envDirs) => {
+  const index = variableIndex(files, envDirs);
+  return renamed(files, index.renameEdits(occurrenceIn(index, files, file, text, n), newName));
+};
+const places = list => list.map(o => `${path.basename(o.fsPath)}:${o.line}:${o.start}`).sort();
+
+test('parser: positions of variables, scripts and substituted lines', () => {
+  const text = '@a = 1\r\n\r\n### T {{no}}\r\n  @b = 2\r\n< {%\r\n  x();\r\n%}\r\n# {{no}}\r\nGET http://x/{{a}}\r\n  ?q={{b}}\r\nH: {{a}}\r\n\r\n# {{b}}\r\n<@ ./{{a}}.json\r\n\r\n> {% y(); %}\r\n>> ./{{a}}.txt\r\n';
+  const { blocks } = parse(text);
+  assert.deepStrictEqual(blocks.map(b => [b.startLine, b.endLine, b.fileScope]), [[0, 1, true], [2, 17, false]]);
+  assert.deepStrictEqual(blocks[0].variables, [{ name: 'a', line: 0, start: 1, end: 2 }]);
+  assert.deepStrictEqual(blocks[1].variables, [{ name: 'b', line: 3, start: 3, end: 4 }]);
+  assert.deepStrictEqual(blocks[1].scripts.map(s => [s.code, s.line, s.character]), [['\n  x();\n', 4, 4], [' y(); ', 15, 4]]);
+  assert.deepStrictEqual(blocks[1].substituted.filter(no => text.split('\r\n')[no]), [8, 9, 10, 12, 13, 16]);
+});
+
+test('variables: request variables are separate from those of the file', () => {
+  const files = { '/w/a.http': '@host = a\n\n### A\nGET http://{{host}}/\n\n### B\n@host = {{host}}/v2\nGET http://{{ host }}/\n' };
+  const index = variableIndex(files);
+  const local = occurrenceIn(index, files, '/w/a.http', 'host }}');
+  assert.deepStrictEqual(places(index.definitions(local)), ['a.http:6:1']);
+  assert.deepStrictEqual(places(index.references(local)), ['a.http:6:1', 'a.http:7:14']);
+  assert.strictEqual(rename(files, '/w/a.http', 'host }}', 'own')['/w/a.http'],
+    '@host = a\n\n### A\nGET http://{{host}}/\n\n### B\n@own = {{host}}/v2\nGET http://{{ own }}/\n');
+  assert.strictEqual(rename(files, '/w/a.http', 'host', 'base')['/w/a.http'],
+    '@base = a\n\n### A\nGET http://{{base}}/\n\n### B\n@host = {{base}}/v2\nGET http://{{ host }}/\n');
+});
+
+test('variables: values are resolved in the request that uses them', () => {
+  // {{id}} in @url is the one of the request
+  const files = { '/w/a.http': '@url = http://x/{{id}}\n\n### A\n@id = 1\nGET {{url}}\n\n### B\n< {% request.variables.set("id", 2); %}\nGET {{url}}\n' };
+  assert.strictEqual(rename(files, '/w/a.http', 'id', 'item')['/w/a.http'], files['/w/a.http'].replace(/\bid\b/g, 'item'));
+});
+
+const ENV = {
+  '/w/http-client.env.json': '{\n  "$shared": { "host": "s" },\n  "dev": {\n    "host": "d",\n    "url": "http://{{host}}",\n    "Security": { "Auth": { "host": { "Scope": "{{host}}" } } }\n  }, "prod": { "n": [1, -2e3, true, null] }\n}\n',
+  '/w/http-client.private.env.json': '{"dev":{"host":"p"},"prod":{"other":"host"}}',
+  '/w/a.http': 'GET {{url}}/{{host}}\n\n> {%\n  // client.global.set("host", 1)\n  client.log(request.environment.get("host"), client.variables.environment.get(\'host\'));\n  client.global.headers.set("host", "x");\n%}\n',
+  '/w/sub/b.http': '### B {{host}}\n# {{host}}\nPOST http://{{host}}\n\n<@ ./body.json\n',
+  '/w/sub/body.json': '{"h": "{{host}}", "host": 1}'
+};
+
+test('variables: environment variables in all files', () => {
+  const index = variableIndex(ENV);
+  const usage = occurrenceIn(index, ENV, '/w/sub/b.http', 'host', 2);
+  assert.deepStrictEqual(places(index.definitions(usage, 'dev')), ['http-client.private.env.json:0:9'], 'the value that is used');
+  assert.deepStrictEqual(places(index.definitions(usage, 'prod')), ['http-client.env.json:1:16'], '$shared');
+  assert.deepStrictEqual(places(index.definitions(usage, null)), ['http-client.env.json:1:16']);
+  const url = occurrenceIn(index, ENV, '/w/a.http', 'url');
+  assert.deepStrictEqual(places(index.definitions(url, 'prod')), ['http-client.env.json:4:5'], 'only in another environment');
+
+  const result = rename(ENV, '/w/http-client.env.json', 'host', 'server');
+  assert.strictEqual(result['/w/http-client.env.json'], ENV['/w/http-client.env.json']
+    .replace('"host": "s"', '"server": "s"').replace('"host": "d"', '"server": "d"').replace('http://{{host}}', 'http://{{server}}'));
+  assert.strictEqual(result['/w/http-client.private.env.json'], '{"dev":{"server":"p"},"prod":{"other":"host"}}');
+  assert.strictEqual(result['/w/a.http'], ENV['/w/a.http'].replace('/{{host}}', '/{{server}}')
+    .replace('environment.get("host")', 'environment.get("server")').replace("get('host')", "get('server')"));
+  assert.strictEqual(result['/w/sub/b.http'], ENV['/w/sub/b.http'].replace('http://{{host}}', 'http://{{server}}'));
+  assert.strictEqual(result['/w/sub/body.json'], '{"h": "{{server}}", "host": 1}');
+});
+
+test('variables: environments of other folders are separate', () => {
+  const files = {
+    '/w/http-client.env.json': '{"dev":{"host":"1"}}', '/w/a.http': 'GET {{host}}\n',
+    '/x/http-client.env.json': '{"dev":{"host":"2"}}', '/x/b.http': 'GET {{host}}\n', '/y/c.http': 'GET {{host}}\n'
+  };
+  const dirs = { '/x/b.http': '/x', '/y/c.http': '/y' };
+  const result = rename(files, '/w/a.http', 'host', 'h', 0, dirs);
+  assert.deepStrictEqual(Object.keys(files).filter(f => result[f] !== files[f]), ['/w/http-client.env.json', '/w/a.http']);
+});
+
+test('variables: global variables and external scripts', () => {
+  const files = {
+    '/w/a.http': '### A\nGET http://x\n\n> {% client.global.set("id", 1); client.global.set("id" + 1, 2); %}\n',
+    '/w/b.http': '### B\n< ./sign.js\nGET http://x/{{id}}\nX: {{sig}}\n\n### C\nGET http://x/{{sig}}\n',
+    '/w/sign.js': 'request.variables.set("sig",\n  client.global.get("id"));\n'
+  };
+  const byId = rename(files, '/w/b.http', 'id', 'itemId');
+  assert.strictEqual(byId['/w/a.http'], files['/w/a.http'].replace('"id", 1', '"itemId", 1'));
+  assert.strictEqual(byId['/w/b.http'], files['/w/b.http'].replace('{{id}}', '{{itemId}}'));
+  assert.strictEqual(byId['/w/sign.js'], files['/w/sign.js'].replace('"id"', '"itemId"'));
+  const bySig = rename(files, '/w/b.http', 'sig', 'signature', 1);
+  assert.strictEqual(bySig['/w/b.http'], files['/w/b.http'].replace('X: {{sig}}', 'X: {{signature}}'), 'not in the other request');
+  assert.ok(bySig['/w/sign.js'].includes('set("signature"'));
+  const index = variableIndex(files);
+  assert.deepStrictEqual(index.scriptNames('/w/b.http', 2), { request: ['sig'], global: ['id'] });
+  assert.deepStrictEqual(index.scriptNames('/w/a.http', 1), { request: [], global: ['id'] });
+});
+
+test('variables: renames that are refused', () => {
+  const files = { ...ENV, '/w/a.http': '@mine = 1\nGET {{url}}/{{host}}/{{nope}}/{{$uuid}}\n' };
+  const refused = (text, newName, reason, n = 0, f = files) => assert.throws(() => rename(f, '/w/a.http', text, newName, n), reason);
+  assert.strictEqual(occurrenceIn(variableIndex(files), files, '/w/a.http', '$uuid'), undefined);
+  refused('nope', 'x', /not defined/);
+  for (const bad of ['', 'a b', '$x', '{{x}}', 'a"b']) refused('host', bad, /not a valid/);
+  refused('host', 'url', /already/);
+  refused('host', 'mine', /already/);
+  refused('host', 'Security', /not a valid/);
+  refused('host', 'x', /http-client\.env\.json/, 0, { ...files, '/w/http-client.env.json': '{"dev": {"host": "x",' });
+  assert.deepStrictEqual(rename(files, '/w/a.http', 'host', 'host'), files, 'the same name: nothing to do');
+});
+
+test('variables: a rename does not change what is sent', () => {
+  const files = {
+    '/w/http-client.env.json': '{"$shared":{"host":"h"},"dev":{"base":"http://{{host}}/{{path}}"}}',
+    '/w/a.http': '@path = p\n@url = {{base}}?{{q}}\n\n### A\n@q = 1\nGET {{url}}\nX: {{path}}\n\n### B\n@path = {{path}}/b\n@q = 2\nPOST {{url}}\n\n{"p":"{{path}}","h":{"a":"{{host}}"}}\n'
+  };
+  const sent = f => {
+    const env = JSON.parse(f['/w/http-client.env.json']);
+    const parsed = parse(f['/w/a.http']);
+    return parsed.requests.map(r => buildRequest(r, { envVars: { ...env.$shared, ...env.dev }, fileVars: parsed.fileVariables, localVars: r.variables }, '/w'));
+  };
+  const index = variableIndex(files);
+  for (const occurrence of index.occurrences) {
+    assert.deepStrictEqual(sent(renamed(files, index.renameEdits(occurrence, 'renamed'))), sent(files), JSON.stringify(occurrence.name));
+  }
+  assert.ok(index.occurrences.length > 15);
+});
+
+test('intellisense: variable names in scripts', () => {
+  const names = before => (intellisense.scriptCompletions(before, 'pre') || {}).names;
+  assert.strictEqual(names('client.variables.global.get("'), 'global');
+  assert.strictEqual(names('client.variables.file.get("a'), 'file');
+  assert.strictEqual(names('client.variables.environment.get("'), 'environment');
+  assert.strictEqual(names("client.variables.request.set('"), 'request');
+  assert.strictEqual(names('request.variables.get("'), 'request');
+  assert.strictEqual(names('client.global.headers.set("'), undefined);
 });
 
 server.listen(0, '127.0.0.1', async () => {

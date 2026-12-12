@@ -46,6 +46,9 @@ const vscode = {
   DiagnosticSeverity: { Error: 0 },
   DocumentSymbol: class { constructor(name, detail, kind, range, selectionRange) { Object.assign(this, { name, detail, kind, range, selectionRange }); } },
   SymbolKind: { Function: 11 },
+  Location: class { constructor(uri, range) { this.uri = uri; this.range = range; } },
+  DocumentHighlight: class { constructor(range, kind) { this.range = range; this.kind = kind; } },
+  DocumentHighlightKind: { Read: 1, Write: 2 },
   DocumentLink: class { constructor(range, target) { this.range = range; this.target = target; } },
   CodeLens: class { constructor(r, c) { this.range = r; this.command = c; } },
   CompletionItem: class { constructor(l, k) { this.label = l; this.kind = k; } },
@@ -74,6 +77,10 @@ const vscode = {
     registerCodeLensProvider: (s, p) => { providers[s.language === 'http-client' ? 'codeLens' : 'responseLens'] = p; return {}; },
     registerCompletionItemProvider: (s, p) => { providers.completion = p; return {}; },
     registerHoverProvider: (s, p) => { providers.hover = p; return {}; },
+    registerDefinitionProvider: (s, p) => { providers.definition = p; return {}; },
+    registerReferenceProvider: (s, p) => { providers.references = p; return {}; },
+    registerRenameProvider: (s, p) => { providers.rename = p; return {}; },
+    registerDocumentHighlightProvider: (s, p) => { providers.highlights = p; return {}; },
     registerDocumentLinkProvider: (s, p) => { providers.links = p; return {}; },
     registerDocumentSymbolProvider: (s, p) => { providers.symbols = p; return {}; },
     createDiagnosticCollection: () => {
@@ -144,6 +151,7 @@ const vscode = {
       return d;
     },
     registerTextDocumentContentProvider: (s, p) => { providers.content = p; return {}; },
+    findFiles: async () => fs.readdirSync(dir).filter(f => f.endsWith('.http')).map(f => Uri.file(path.join(dir, f))),
     createFileSystemWatcher: () => ({ onDidChange() {}, onDidCreate() {}, onDidDelete() {}, dispose() {} }),
     onDidOpenTextDocument: f => { providers.onOpen = f; return {}; },
     onDidCreateFiles: () => ({}),
@@ -216,6 +224,37 @@ server.listen(0, '127.0.0.1', async () => {
 
     const hover = providers.hover.provideHover({ ...doc, getText: r => r ? r.text : text }, { line: 1, character: 15 });
     assert.ok(hover.contents.value.includes('environment'), hover.contents.value);
+
+    // Definition, references, rename and highlights of variables: other files on disk, the environment
+    // files (with a byte order mark) and the text of the editor instead of the saved one
+    fs.writeFileSync(path.join(dir, 'other.http'), '\uFEFFGET http://{{host}}/{{p}}\n');
+    const place = l => [path.basename(l.uri.path), ...l.range.a.slice(0, 2)].join(':');
+    const onHost = { line: 1, character: 14 };
+    assert.deepStrictEqual((await providers.definition.provideDefinition(doc, onHost)).map(place), ['http-client.env.json:0:9']);
+    assert.deepStrictEqual((await providers.references.provideReferences(doc, onHost, { includeDeclaration: true })).map(place),
+      ['api.http:1:13', 'api.http:10:13', 'http-client.env.json:0:9', 'other.http:0:13']);
+    assert.strictEqual((await providers.references.provideReferences(doc, onHost, { includeDeclaration: false })).length, 3);
+    const unsaved = makeDoc(file, `# unsaved\n${text}`);
+    vscode.workspace.textDocuments[0] = unsaved;
+    assert.strictEqual((await providers.rename.prepareRename(unsaved, { line: 2, character: 14 })).placeholder, 'host');
+    const envDoc = { ...makeDoc(path.join(dir, 'http-client.env.json'), fs.readFileSync(path.join(dir, 'http-client.env.json'), 'utf8').slice(1)), languageId: 'json' };
+    const renameEdit = await providers.rename.provideRenameEdits(envDoc, { line: 0, character: 10 }, 'server');
+    assert.deepStrictEqual(renameEdit.edits.map(([uri, range, to]) => [place({ uri, range }), to]), [
+      ['api.http:2:13', 'server'], ['api.http:11:13', 'server'], ['http-client.env.json:0:9', 'server'], ['other.http:0:13', 'server']
+    ]);
+    vscode.workspace.textDocuments[0] = doc;
+    await assert.rejects(providers.rename.provideRenameEdits(doc, onHost, 'secret'), /already exists/);
+    await assert.rejects(providers.rename.prepareRename(doc, { line: 1, character: 1 }), /no variable/);
+    const dynamicDoc = makeDoc(file, 'GET http://x/{{$uuid}}\n');
+    await assert.rejects(providers.rename.prepareRename(dynamicDoc, { line: 0, character: 17 }), /Dynamic/);
+    assert.deepStrictEqual(providers.highlights.provideDocumentHighlights(doc, { line: 10, character: 23 }).map(h => [h.range.a[0], h.kind]), [[6, 2], [10, 1]]);
+    assert.strictEqual(providers.highlights.provideDocumentHighlights(doc, { line: 1, character: 1 }), undefined);
+    const untitled = { ...makeDoc('Untitled-1', '@a = 1\nGET http://{{a}}/{{host}}\n'), uri: Uri.from({ scheme: 'untitled', path: 'Untitled-1' }) };
+    assert.deepStrictEqual((await providers.definition.provideDefinition(untitled, { line: 1, character: 13 })).map(place), ['Untitled-1:0:1']);
+    const setDoc = makeDoc(file, '### S\n< {% request.variables.set("mine", 1); %}\nGET http://x/{{\n\n> {%\nrequest.variables.get("\n%}\n');
+    assert.ok(providers.completion.provideCompletionItems(setDoc, { line: 2, character: 15 }).some(i => i.label === 'mine'));
+    assert.deepStrictEqual(providers.completion.provideCompletionItems(setDoc, { line: 5, character: 23 }).map(i => i.label), ['mine']);
+    fs.rmSync(path.join(dir, 'other.http'));
 
     // Methods, headers and the script API
     const isDoc = makeDoc(file, '### X\nPO\n\n### Y\nGET http://x\nContent-Type: \n\n> {%\nclient.global.get("\n%}\n');

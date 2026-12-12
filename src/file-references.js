@@ -12,7 +12,7 @@ function fileReferences(text) {
     for (const script of [...req.preScripts, ...req.handlers]) {
       if (script.file !== undefined) found.push({ path: script.file, line: script.line });
     }
-    for (const part of req.body) if (part.type === 'file') found.push({ path: part.path, line: part.line });
+    for (const part of req.body) if (part.type === 'file') found.push({ path: part.path, line: part.line, ...(part.substitute && { substitute: true }) });
     if (req.responseFile) found.push({ path: req.responseFile.path, line: req.responseFile.line, output: true });
   }
   return found.sort((a, b) => a.line - b.line).flatMap(ref => {

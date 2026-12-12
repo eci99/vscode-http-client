@@ -11,6 +11,7 @@ const { formatResults, STATUS_LINE, isBinaryResponse } = require('./src/format')
 const { DYNAMIC_VARIABLES, describeVariable } = require('./src/variables');
 const intellisense = require('./src/intellisense');
 const { fileReferences: fileReferencesIn, movedReferenceEdits } = require('./src/file-references');
+const { buildIndex } = require('./src/variable-references');
 const { VisualEditorProvider, VIEW_TYPE: VISUAL_EDITOR, openWith } = require('./src/visual-editor');
 const { EnvironmentEditor } = require('./src/env-editor');
 const { createAuthProvider } = require('./src/auth');
@@ -670,8 +671,15 @@ function contextCompletions(doc, pos) {
       if (!found) return undefined;
       const range = rangeOf(found.typed);
       if (found.names) {
-        const names = found.names === 'global' ? Object.keys(globals) : [...environmentKeys(variableState(doc).envs)];
-        return names.map(n => item(n, K.Variable, range, {
+        const { envs, state } = variableState(doc);
+        const set = scriptNames(doc, pos.line);
+        const names = {
+          global: () => [...Object.keys(globals), ...set.global],
+          environment: () => [...environmentKeys(envs)],
+          file: () => Object.keys(state.fileVars),
+          request: () => set.request
+        }[found.names]();
+        return [...new Set(names)].map(n => item(n, K.Variable, range, {
           detail: `${found.names} variable`, documentation: docMd(`\`${n}\``, 'kinds-of-variables')
         }));
       }
@@ -709,6 +717,12 @@ const completionProvider = {
     environmentKeys(envs).forEach(k => add(k, 'environment variable', V, valueDoc(k)));
     Object.keys(state.fileVars).forEach(k => add(k, 'file variable', V, valueDoc(k)));
     Object.keys(globals).forEach(k => add(k, 'global variable (client.global)', V, valueDoc(k)));
+    // Variables that scripts of this file set; they have no value before the script has run.
+    const set = scriptNames(doc, pos.line);
+    const addSet = (names, detail) => names.filter(n => !items.some(i => i.label === n)).forEach(n =>
+      add(n, detail, V, docMd('Set by a script; it has a value once the script has run.', 'kinds-of-variables')));
+    addSet(set.request, 'request variable (set by a script)');
+    addSet(set.global, 'global variable (set by a script)');
     DYNAMIC_VARIABLES.forEach(([n, d]) => add(n, d, vscode.CompletionItemKind.Function, docMd(d, 'dynamic-variables')));
     return items;
   }
@@ -734,6 +748,11 @@ const updatePathsSetting = () => vscode.workspace.getConfiguration('httpClient')
 const pendingMoveEdits = new Map();
 const renameKey = files => files.map(({ oldUri, newUri }) => `${oldUri.fsPath}\n${newUri.fsPath}`).join('\n');
 
+// The text of a file as in the editor (without the byte order mark), or undefined if it cannot be read.
+function readText(fsPath) {
+  try { return fs.readFileSync(fsPath, 'utf8').replace(/^\uFEFF/, ''); } catch (e) { return undefined; }
+}
+
 // The .http files with their current text: the editor's for open ones, which may not be saved.
 async function httpFiles() {
   const uris = await vscode.workspace.findFiles('**/*.{http,rest}', '**/{node_modules,.git}/**');
@@ -743,7 +762,8 @@ async function httpFiles() {
   for (const uri of uris) {
     const key = path.resolve(uri.fsPath);
     if (open.has(key)) continue;
-    try { open.set(key, fs.readFileSync(key, 'utf8')); } catch (e) { /* gone in the meantime */ }
+    const text = readText(key);
+    if (text !== undefined) open.set(key, text); // otherwise gone in the meantime
   }
   return [...open].map(([fsPath, text]) => ({ fsPath, text }));
 }
@@ -786,6 +806,97 @@ async function didRenameFiles(event) {
   }
   await vscode.workspace.applyEdit(workspaceEdit);
 }
+
+// ------------------------------------------------------------------ definition, references, rename
+
+// What identifies a document in the index: the path of a file, otherwise (untitled, git, …) its URI.
+const indexKey = doc => (doc.uri.scheme === 'file' ? path.resolve(doc.uri.fsPath) : doc.uri.toString());
+
+/** Index of the variables in the given .http files ({ fsPath, text }) and in `doc`, with the files they use. */
+function indexVariables(files, doc) {
+  const open = new Map(vscode.workspace.textDocuments
+    .filter(d => d.uri.scheme === 'file').map(d => [path.resolve(d.uri.fsPath), d.getText()]));
+  const read = fsPath => (open.has(fsPath) ? open.get(fsPath) : readText(fsPath));
+  const key = indexKey(doc);
+  const envDirs = new Set();
+  const withEnvDir = (file, anchor) => {
+    const env = findEnvFiles(anchor);
+    if (env) envDirs.add(path.resolve(env.dir));
+    return { ...file, envDir: env ? path.resolve(env.dir) : undefined };
+  };
+  const all = files.filter(f => f.fsPath !== key).map(f => withEnvDir(f, { uri: vscode.Uri.file(f.fsPath) }));
+  if (doc.languageId === LANG) all.push(withEnvDir({ fsPath: key, text: doc.getText(), dir: baseDirFor(doc) }, doc));
+  else envDirs.add(path.dirname(key));
+  const envFiles = [...envDirs].flatMap(dir => [ENV_FILE, PRIVATE_ENV_FILE].map(name => path.join(dir, name)))
+    .map(fsPath => ({ fsPath, text: fsPath === key ? doc.getText() : read(fsPath) }))
+    .filter(f => f.text !== undefined);
+  return buildIndex({ httpFiles: all, envFiles, readLinked: read });
+}
+
+/** Names of variables set by the scripts of this file, for the request at the line. */
+function scriptNames(doc, line) {
+  return indexVariables([], doc).scriptNames(indexKey(doc), line);
+}
+
+const rangeOfOccurrence = o => new vscode.Range(o.line, o.start, o.line, o.end);
+
+/** The variable at a position, looked up in the whole workspace; undefined if there is none. */
+async function variableAt(doc, pos) {
+  const index = indexVariables(await httpFiles(), doc);
+  const key = indexKey(doc);
+  const occurrence = index.occurrenceAt(key, pos.line, pos.character);
+  const location = o => new vscode.Location(o.fsPath === key ? doc.uri : vscode.Uri.file(o.fsPath), rangeOfOccurrence(o));
+  return occurrence && { index, occurrence, location };
+}
+
+const definitionProvider = {
+  async provideDefinition(doc, pos) {
+    const at = await variableAt(doc, pos);
+    return at && at.index.definitions(at.occurrence, selectedEnv()).map(at.location);
+  }
+};
+
+const referenceProvider = {
+  async provideReferences(doc, pos, context) {
+    const at = await variableAt(doc, pos);
+    return at && at.index.references(at.occurrence)
+      .filter(o => context.includeDeclaration || !o.definition).map(at.location);
+  }
+};
+
+const renameProvider = {
+  // VS Code shows the message of a thrown error.
+  async prepareRename(doc, pos) {
+    const at = await variableAt(doc, pos);
+    if (!at) {
+      const dynamic = doc.getWordRangeAtPosition(pos, /\{\{\s*\$[^{}]*\}\}/);
+      throw new Error(dynamic ? 'Dynamic variables cannot be renamed.' : 'There is no variable to rename here.');
+    }
+    at.index.checkRenamable(at.occurrence);
+    return { range: rangeOfOccurrence(at.occurrence), placeholder: at.occurrence.name };
+  },
+  async provideRenameEdits(doc, pos, newName) {
+    const at = await variableAt(doc, pos);
+    if (!at) return undefined;
+    const workspaceEdit = new vscode.WorkspaceEdit();
+    for (const edit of at.index.renameEdits(at.occurrence, newName.trim())) {
+      const { uri, range } = at.location(edit);
+      workspaceEdit.replace(uri, range, edit.newText);
+    }
+    return workspaceEdit;
+  }
+};
+
+// Runs on every cursor move, so only this file (and what it uses) is read.
+const highlightProvider = {
+  provideDocumentHighlights(doc, pos) {
+    const index = indexVariables([], doc);
+    const key = indexKey(doc);
+    const occurrence = index.occurrenceAt(key, pos.line, pos.character);
+    return occurrence && index.references(occurrence).filter(o => o.fsPath === key).map(o => new vscode.DocumentHighlight(
+      rangeOfOccurrence(o), o.definition ? vscode.DocumentHighlightKind.Write : vscode.DocumentHighlightKind.Read));
+  }
+};
 
 const documentLinkProvider = {
   provideDocumentLinks(doc) {
@@ -865,6 +976,8 @@ function activate(context) {
   updateStatusBar();
 
   const selector = { language: LANG };
+  const envSelector = { scheme: 'file', pattern: `**/{${ENV_FILE},${PRIVATE_ENV_FILE}}` };
+  const variableFiles = [selector, envSelector];
   const diagnostics = vscode.languages.createDiagnosticCollection('http-client');
   const checkAll = () => vscode.workspace.textDocuments.forEach(doc => checkFiles(doc, diagnostics));
   checkAll();
@@ -895,6 +1008,10 @@ function activate(context) {
     vscode.workspace.onDidOpenTextDocument(doc => checkFiles(doc, diagnostics)),
     vscode.workspace.onDidChangeTextDocument(e => checkFiles(e.document, diagnostics)),
     vscode.workspace.onDidCloseTextDocument(doc => diagnostics.delete(doc.uri)),
+    vscode.languages.registerDefinitionProvider(variableFiles, definitionProvider),
+    vscode.languages.registerReferenceProvider(variableFiles, referenceProvider),
+    vscode.languages.registerRenameProvider([...['file', 'untitled'].map(scheme => ({ language: LANG, scheme })), envSelector], renameProvider),
+    vscode.languages.registerDocumentHighlightProvider(selector, highlightProvider),
     vscode.languages.registerDocumentLinkProvider(selector, documentLinkProvider),
     vscode.workspace.registerTextDocumentContentProvider(RESPONSE_SCHEME, responseProvider),
     vscode.languages.registerCodeLensProvider(selector, codeLensProvider),

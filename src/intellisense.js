@@ -410,12 +410,12 @@ function contextAt(lines, line, character) {
 
 /**
  * Completions in a script for the text before the cursor.
- * Returns { members: {name: entry}, typed } or { names: 'global' | 'environment', typed }, or undefined.
+ * Returns { members: {name: entry}, typed } or { names: 'global' | 'environment' | 'file' | 'request', typed }, or undefined.
  */
 function scriptCompletions(before, scriptKind) {
   // Inside the string argument of a call that takes a variable name
-  const arg = before.match(/\b(client\.global\.(?:get|set|clear)|request\.environment\.get)\(\s*["']([\w.$-]*)$/);
-  if (arg) return { names: arg[1].startsWith('client') ? 'global' : 'environment', typed: arg[2] };
+  const arg = before.match(/\b(?:client\.variables|client|request)\.(global|environment|file|variables|request)\.(?:get|set|clear)\(\s*["']([\w.$-]*)$/);
+  if (arg) return { names: arg[1] === 'variables' ? 'request' : arg[1], typed: arg[2] };
   // No suggestions inside other strings: a quote is left after removing the closed strings.
   if (/["'`]/.test(before.replace(/(["'`])(?:(?!\1)[^\\]|\\.)*\1/g, ''))) return undefined;
   const member = before.match(/((?:[\w$]+(?:\([^()]*\))?\.)+)([\w$]*)$/);

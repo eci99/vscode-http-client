@@ -3,6 +3,18 @@
 All notable changes to this extension are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- **Go to Definition** (`F12`), **Find All References** (`Shift+F12`) and **Rename Symbol** (`F2`)
+  for variables. They work from `{{name}}`, `@name =`, script calls such as
+  `client.global.get("name")` and the keys of the environment files, and cover all `.http` files,
+  both environment files, external scripts and body files included with `<@`.
+- The occurrences of the variable at the cursor are highlighted.
+- Completion of variable names in `client.variables.*.get("…")` and `request.variables.get("…")`;
+  after `{{`, variables set by the scripts of the file are suggested too.
+
 ## [0.1.17] – 2026-12-10
 
 ### Added
