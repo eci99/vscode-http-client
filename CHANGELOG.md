@@ -3,6 +3,12 @@
 All notable changes to this extension are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.20] – 2026-12-12
+
+### Changed
+
+- The extension is now called *HTTP-Client (with MCP)*. Its ID, commands and settings stay the same.
+
 ## [0.1.19] – 2026-12-12
 
 ### Added

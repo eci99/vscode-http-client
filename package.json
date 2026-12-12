@@ -1,8 +1,8 @@
 {
   "name": "http-client-ij-style",
-  "displayName": "HTTP-Client (IntelliJ style)",
+  "displayName": "HTTP-Client (with MCP)",
   "description": "A complete REST client compatible with the IntelliJ HTTP Client: requests and environments in plain-text .http and JSON files that can also be edited visually. Variables, scripts, tests, cookies, GraphQL.",
-  "version": "0.1.19",
+  "version": "0.1.20",
   "publisher": "eci99",
   "license": "MIT",
   "icon": "images/icon.png",

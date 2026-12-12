@@ -1,6 +1,6 @@
 # Examples
 
-Example `.http` files for the HTTP-Client (IntelliJ style) extension. They use the public
+Example `.http` files for the HTTP-Client (with MCP) extension. They use the public
 services [httpbin.org](https://httpbin.org), which echoes requests back, and the
 [Countries GraphQL API](https://countries.trevorblades.com).
 

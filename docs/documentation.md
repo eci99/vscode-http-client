@@ -1,4 +1,4 @@
-# HTTP-Client (IntelliJ style) – Documentation
+# HTTP-Client (with MCP) – Documentation
 
 This is the complete reference for the extension. The [README](../README.md) gives a short
 overview; this page describes every feature in detail.
